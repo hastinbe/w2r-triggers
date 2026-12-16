@@ -2,11 +2,12 @@
 //!
 //! This version reads a subset. A document that uses a part of the spec it does not run yet is
 //! refused with the code `unsupported` and a JSON pointer to that part, so a map never half-works.
-//! What it runs: locations; the conditions `cond.always`, `cond.never`, `cond.elapsed`,
-//! `cond.switch`, `cond.accumulate` and `cond.command`; the actions `act.victory`, `act.defeat`,
-//! `act.preserve`, `act.wait`, `act.comment`, `act.switch`, `act.resources`, `act.create` and
-//! `act.kill`. Not yet: variables, unit variables, briefings, optional features, value references
-//! (`{"var": ...}`), `where` filters, the `Allies`/`Foes` groups and every other block.
+//!
+//! What it reads: locations, switches, variables and unit variables; value references
+//! (`{"var": ...}`) wherever a number is taken; the conditions and actions in [`Condition`] and
+//! [`Action`]. Not yet: briefings, optional features, `where` filters, a unit variable's `placed`,
+//! the `Allies`/`Foes` groups, memory values and the blocks named in `LATER_CONDITIONS` and
+//! `LATER_ACTIONS`.
 
 use w2r_formats::json::{self, Value};
 
@@ -14,6 +15,10 @@ use w2r_formats::json::{self, Value};
 pub const FORMAT: u16 = 1;
 /// The largest document (DOC-01).
 pub const MAX_DOCUMENT: usize = 1024 * 1024;
+/// The most variables, and the most unit variables, a document may declare.
+pub const MAX_VARS: usize = 4096;
+/// The longest text after placeholders (TXT-01).
+pub const MAX_TEXT: usize = 199;
 
 /// Why a document is refused: a validation code (VAL-01) and a JSON pointer to the place.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +42,7 @@ pub enum Cmp {
 }
 
 impl Cmp {
-    pub fn holds(self, value: u64, n: u64) -> bool {
+    pub fn holds(self, value: i64, n: i64) -> bool {
         match self {
             Cmp::AtLeast => value >= n,
             Cmp::AtMost => value <= n,
@@ -55,7 +60,17 @@ pub enum Players {
     All,
     Humans,
     Computers,
-    /// The neutral player (15): only where units are selected or counted.
+    /// The neutral player (15): only where units are selected, counted or given.
+    Neutral,
+}
+
+/// One player (`Player`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// `P1`..`P8` as 0..7.
+    P(u8),
+    Current,
+    /// Only where a unit can be given to the neutral player.
     Neutral,
 }
 
@@ -82,26 +97,52 @@ pub struct Location {
     pub layers: u8,
 }
 
-/// Which unit types a block is about (`UnitFilter`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnitFilter {
-    Type(u8),
-    Any,
-    /// Every unit that is not a building.
-    Men,
-    Buildings,
-    Workers,
+/// A declared variable (§6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Var {
+    pub name: String,
+    /// One value for each player, or one for all.
+    pub per_player: bool,
+    /// An i32, or a u32.
+    pub signed: bool,
+    /// The starting value, as its 32 bits.
+    pub initial: u32,
 }
 
-/// A unit selection (UNI-01), the form that names players, a filter and a location.
+/// A declared unit variable (§7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitVar {
+    pub name: String,
+    pub per_player: bool,
+}
+
+/// A variable to read: its place in [`Document::vars`], and whose value for a per-player one
+/// (`None` for a global one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Units {
-    /// 0: all of them; else the first so many.
-    pub count: u8,
-    pub unit: UnitFilter,
-    pub player: Players,
-    /// 0: anywhere.
-    pub location: u8,
+pub struct VarRef {
+    pub var: u16,
+    pub player: Option<Who>,
+}
+
+/// A variable to change: every player of `players` for a per-player one (`None` for a global one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarTarget {
+    pub var: u16,
+    pub players: Option<Players>,
+}
+
+/// A unit variable: its place in [`Document::unit_vars`], and whose for a per-player one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitRef {
+    pub var: u16,
+    pub player: Option<Who>,
+}
+
+/// A number in a block: written out, or a variable's value when the block runs (NUM-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Num {
+    N(i64),
+    Var(VarRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +159,10 @@ pub enum Mod {
     Set,
     Add,
     Subtract,
+    /// The last three are for variables only (VAR-02).
+    Multiply,
+    Divide,
+    Mod,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,59 +173,246 @@ pub enum SwitchDo {
     Random,
 }
 
+/// Which unit types a block is about (`UnitFilter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitFilter {
+    Type(u8),
+    Any,
+    /// Every unit that is not a building.
+    Men,
+    Buildings,
+    Workers,
+}
+
+/// A unit selection (UNI-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Units {
+    /// The unit a variable holds, or none.
+    Var(UnitRef),
+    Pick {
+        /// 0: all of them; else the first so many.
+        count: Num,
+        unit: UnitFilter,
+        player: Players,
+        /// 0: anywhere.
+        location: u8,
+    },
+}
+
+/// How `act.uvar.set` chooses among the selected units (UV-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    First,
+    Random,
+    Nearest,
+    MostHp,
+    LeastHp,
+}
+
+/// What of a unit `act.var.copy` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Hp,
+    Mana,
+    X,
+    Y,
+    Type,
+    Owner,
+}
+
+/// Where `act.var.copy` takes its value from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum From {
+    Var(VarRef),
+    /// `lo..=hi`.
+    Random(i64, i64),
+    /// How many units are selected.
+    Count(Units),
+    Unit(UnitRef, Field),
+}
+
+/// An order of `act.order`, with the game's order id in [`Order::id`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Stop,
+    Stand,
+    Move(u8),
+    Patrol(u8),
+    /// Attack-move to a location.
+    AttackAt(u8),
+    AttackUnit(UnitRef),
+    Follow(UnitRef),
+}
+
+impl Order {
+    pub fn id(self) -> u8 {
+        match self {
+            Order::Stop => 2,
+            Order::Move(_) => 3,
+            Order::Patrol(_) => 5,
+            Order::Follow(_) => 6,
+            Order::AttackAt(_) | Order::AttackUnit(_) => 8,
+            Order::Stand => 13,
+        }
+    }
+}
+
+/// A piece of a text: literal bytes, or a variable printed in decimal (TXT-01).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextPart {
+    Lit(String),
+    Var(VarRef),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Condition {
     Always,
     Never,
     Elapsed {
         cmp: Cmp,
-        n: u32,
+        n: Num,
     },
     /// `switch` is 1..=256.
     Switch {
         switch: u16,
         set: bool,
     },
+    Var {
+        var: VarRef,
+        cmp: Cmp,
+        n: Num,
+    },
     Accumulate {
         player: Players,
         cmp: Cmp,
-        n: u32,
+        n: Num,
         resource: Resource,
     },
     /// Finished units of `unit` owned by `player` in `location` (0: anywhere), compared to `n`.
     Command {
         player: Players,
         cmp: Cmp,
-        n: u32,
+        n: Num,
         unit: UnitFilter,
         location: u8,
+    },
+    UnitAlive {
+        unit: UnitRef,
+        alive: bool,
+    },
+    UnitIn {
+        unit: UnitRef,
+        location: u8,
+    },
+    UnitType {
+        unit: UnitRef,
+        is: UnitFilter,
+    },
+    UnitOwner {
+        unit: UnitRef,
+        player: Players,
+    },
+    UnitHp {
+        unit: UnitRef,
+        cmp: Cmp,
+        n: Num,
+        percent: bool,
+    },
+    UnitMana {
+        unit: UnitRef,
+        cmp: Cmp,
+        n: Num,
+    },
+    UnitSame {
+        unit: UnitRef,
+        other: UnitRef,
     },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// `count` units of type `unit` for `player` at the centre of `location`.
-    Create {
-        count: u8,
-        unit: u8,
-        location: u8,
-        player: Players,
-    },
-    Kill(Units),
     Victory,
     Defeat,
     Preserve,
-    Wait(u32),
+    Wait(Num),
     Comment,
+    Text {
+        text: Vec<TextPart>,
+        yellow: bool,
+        /// 1..=60.
+        seconds: u8,
+    },
     Switch {
         switch: u16,
         what: SwitchDo,
     },
+    Var {
+        var: VarTarget,
+        modify: Mod,
+        n: Num,
+    },
+    VarCopy {
+        var: VarTarget,
+        from: From,
+    },
+    /// Moves a location so its centre is the first selected unit's tile (LOC-03).
+    Location {
+        location: u8,
+        to: Units,
+    },
+    /// `count` units of type `unit` for `player` at the centre of `location`; `keep` gets the
+    /// first one made.
+    Create {
+        count: Num,
+        unit: u8,
+        location: u8,
+        player: Who,
+        keep: Option<UnitRef>,
+    },
+    Kill(Units),
+    /// Takes them out of the game with no death.
+    Remove(Units),
+    /// Puts each on the free tile nearest the location's centre; one with no room stays.
+    Move {
+        units: Units,
+        location: u8,
+    },
+    Give {
+        units: Units,
+        to: Who,
+    },
+    Order {
+        units: Units,
+        order: Order,
+    },
+    Hp {
+        units: Units,
+        modify: Mod,
+        n: Num,
+        percent: bool,
+    },
+    Mana {
+        units: Units,
+        modify: Mod,
+        n: Num,
+    },
     Resources {
         player: Players,
         modify: Mod,
-        n: u32,
+        n: Num,
         resource: Resource,
+    },
+    UvarSet {
+        var: UnitRef,
+        pick: Pick,
+        units: Units,
+    },
+    UvarCopy {
+        var: UnitRef,
+        from: UnitRef,
+    },
+    UvarClear {
+        var: UnitRef,
     },
 }
 
@@ -201,55 +433,37 @@ pub struct Document {
     pub rules_off: bool,
     /// In the document's order; ids are distinct.
     pub locations: Vec<Location>,
+    pub vars: Vec<Var>,
+    pub unit_vars: Vec<UnitVar>,
     pub triggers: Vec<Trigger>,
 }
 
 /// Blocks the spec defines and this version does not run.
-const LATER_CONDITIONS: [&str; 14] = [
-    "cond.var",
+const LATER_CONDITIONS: [&str; 6] = [
     "cond.timer",
     "cond.commandMost",
     "cond.kills",
     "cond.opponents",
     "cond.mem",
-    "cond.unit.alive",
-    "cond.unit.in",
-    "cond.unit.type",
-    "cond.unit.owner",
-    "cond.unit.hp",
-    "cond.unit.mana",
-    "cond.unit.same",
     "cond.allied",
 ];
-const LATER_ACTIONS: [&str; 28] = [
-    "act.text",
+const LATER_ACTIONS: [&str; 16] = [
     "act.briefing",
     "act.nextScenario",
-    "act.var",
-    "act.var.copy",
     "act.timer",
     "act.timer.pause",
     "act.timer.resume",
-    "act.location",
-    "act.remove",
-    "act.give",
-    "act.move",
-    "act.order",
     "act.cast",
-    "act.hp",
-    "act.mana",
     "act.invincible",
     "act.mine",
     "act.mem",
-    "act.uvar.set",
-    "act.uvar.copy",
-    "act.uvar.clear",
     "act.transform",
     "act.alliance",
     "act.vision",
     "act.reveal",
     "act.allow",
     "act.terrain",
+    "act.ai",
 ];
 
 /// The `TRIG` section's body: the 12-byte header (spec §4.2) and the document after it.
@@ -315,6 +529,8 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
         return fault("unsupported", "/briefing");
     }
     let mut locations = Vec::new();
+    let mut vars = Vec::new();
+    let mut unit_vars = Vec::new();
     for key in ["requires", "locations", "switches", "vars", "unitVars"] {
         let Some(v) = root.get(key) else { continue };
         let at = format!("/{key}");
@@ -325,10 +541,18 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
             "locations" => locations = location_list(items, &at)?,
             // Switch names are for editors; the ids are checked and the rest is not kept.
             "switches" => switch_names(items, &at)?,
+            "vars" => vars = var_list(items, &at)?,
+            "unitVars" => unit_vars = unit_var_list(items, &at, &vars)?,
+            // No optional feature is implemented (OPT-01).
             _ if items.is_empty() => {}
             _ => return fault("unsupported", &format!("{at}/0")),
         }
     }
+    let names = Names {
+        locations: &locations,
+        vars: &vars,
+        unit_vars: &unit_vars,
+    };
     let Some(list) = root.get("triggers") else {
         return fault("missing_field", "/triggers");
     };
@@ -340,14 +564,27 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     }
     let mut triggers = Vec::with_capacity(list.len());
     for (i, t) in list.iter().enumerate() {
-        triggers.push(trigger(t, &format!("/triggers/{i}"), &locations)?);
+        triggers.push(trigger(t, &format!("/triggers/{i}"), &names)?);
     }
     Ok(Document {
         cycle_ticks,
         rules_off,
         locations,
+        vars,
+        unit_vars,
         triggers,
     })
+}
+
+/// What a block's names resolve against: the whole document's declarations (VAL-01).
+struct Names<'a> {
+    locations: &'a [Location],
+    vars: &'a [Var],
+    unit_vars: &'a [UnitVar],
+}
+
+fn printable(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
 fn location_list(items: &[Value], at: &str) -> Result<Vec<Location>, Fault> {
@@ -360,21 +597,16 @@ fn location_list(items: &[Value], at: &str) -> Result<Vec<Location>, Fault> {
             &["id", "name", "rect", "layers"],
             &["id", "name", "rect"],
         )?;
-        let id = int(
-            item.get("id").expect("checked"),
-            &format!("{at}/id"),
-            1,
-            255,
-        )? as u8;
+        let id = int(have(item, "id"), &format!("{at}/id"), 1, 255)? as u8;
         if out.iter().any(|l| l.id == id) {
             return fault("bad_value", &format!("{at}/id"));
         }
-        let name = text(item.get("name").expect("checked"), &format!("{at}/name"))?;
-        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        let name = text(have(item, "name"), &format!("{at}/name"))?;
+        if name.is_empty() || name.len() > 64 || !printable(name) {
             return fault("bad_value", &format!("{at}/name"));
         }
         let rect_at = format!("{at}/rect");
-        let Some(rect) = item.get("rect").expect("checked").as_array() else {
+        let Some(rect) = have(item, "rect").as_array() else {
             return fault("bad_type", &rect_at);
         };
         if rect.len() != 4 {
@@ -425,22 +657,116 @@ fn switch_names(items: &[Value], at: &str) -> Result<(), Fault> {
     for (i, item) in items.iter().enumerate() {
         let at = format!("{at}/{i}");
         keys(item, &at, &["id", "name"], &["id", "name"])?;
-        let id = int(
-            item.get("id").expect("checked"),
-            &format!("{at}/id"),
-            1,
-            256,
-        )?;
+        let id = int(have(item, "id"), &format!("{at}/id"), 1, 256)?;
         if seen.contains(&id) {
             return fault("bad_value", &format!("{at}/id"));
         }
         seen.push(id);
-        let name = text(item.get("name").expect("checked"), &format!("{at}/name"))?;
-        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        let name = text(have(item, "name"), &format!("{at}/name"))?;
+        if name.is_empty() || name.len() > 64 || !printable(name) {
             return fault("bad_value", &format!("{at}/name"));
         }
     }
     Ok(())
+}
+
+/// DOC-03: `[A-Za-z_][A-Za-z0-9_]{0,31}`.
+fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && !bytes[0].is_ascii_digit()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// `"global"` (the default) or `"player"`: true for the second.
+fn per_player(item: &Value, at: &str) -> Result<bool, Fault> {
+    match item.get("scope") {
+        None => Ok(false),
+        Some(v) => choice(
+            v,
+            &format!("{at}/scope"),
+            &[("global", false), ("player", true)],
+        ),
+    }
+}
+
+fn var_list(items: &[Value], at: &str) -> Result<Vec<Var>, Fault> {
+    if items.len() > MAX_VARS {
+        return fault("too_many", at);
+    }
+    let mut out: Vec<Var> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("{at}/{i}");
+        keys(
+            item,
+            &at,
+            &["name", "scope", "signed", "initial"],
+            &["name"],
+        )?;
+        let name = text(have(item, "name"), &format!("{at}/name"))?;
+        if !valid_name(name) || out.iter().any(|v| v.name == name) {
+            return fault("bad_value", &format!("{at}/name"));
+        }
+        let per_player = per_player(item, &at)?;
+        let signed = match item.get("signed") {
+            None => false,
+            Some(v) => boolean(v, &format!("{at}/signed"))?,
+        };
+        let initial = match item.get("initial") {
+            None => 0,
+            Some(v) => {
+                let (min, max) = value_range(signed);
+                whole(v, &format!("{at}/initial"), min, max)? as u32
+            }
+        };
+        out.push(Var {
+            name: name.to_owned(),
+            per_player,
+            signed,
+            initial,
+        });
+    }
+    Ok(out)
+}
+
+fn unit_var_list(items: &[Value], at: &str, vars: &[Var]) -> Result<Vec<UnitVar>, Fault> {
+    if items.len() > MAX_VARS {
+        return fault("too_many", at);
+    }
+    let mut out: Vec<UnitVar> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("{at}/{i}");
+        keys(item, &at, &["name", "scope", "placed"], &["name"])?;
+        let name = text(have(item, "name"), &format!("{at}/name"))?;
+        // Names are unique across both lists (DOC-03).
+        if !valid_name(name)
+            || out.iter().any(|v| v.name == name)
+            || vars.iter().any(|v| v.name == name)
+        {
+            return fault("bad_value", &format!("{at}/name"));
+        }
+        let per_player = per_player(item, &at)?;
+        if item.get("placed").is_some() {
+            return fault("unsupported", &format!("{at}/placed"));
+        }
+        out.push(UnitVar {
+            name: name.to_owned(),
+            per_player,
+        });
+    }
+    Ok(out)
+}
+
+/// The values a variable can hold, as the numbers a document writes.
+fn value_range(signed: bool) -> (i64, i64) {
+    if signed {
+        (i64::from(i32::MIN), i64::from(i32::MAX))
+    } else {
+        (0, i64::from(u32::MAX))
+    }
 }
 
 /// Checks that `v` is an object with only `allowed` keys and every `required` one.
@@ -457,6 +783,11 @@ fn keys(v: &Value, at: &str, allowed: &[&str], required: &[&str]) -> Result<(), 
     Ok(())
 }
 
+/// A key that `keys` or `args` has already found to be there.
+fn have<'a>(v: &'a Value, key: &str) -> &'a Value {
+    v.get(key).expect("checked to be present")
+}
+
 fn text<'a>(v: &'a Value, at: &str) -> Result<&'a str, Fault> {
     match v.as_str() {
         Some(s) => Ok(s),
@@ -464,18 +795,23 @@ fn text<'a>(v: &'a Value, at: &str) -> Result<&'a str, Fault> {
     }
 }
 
-/// A whole number in `min..=max`. A value reference (`{"var": ...}`, NUM-01) is not read yet.
-fn int(v: &Value, at: &str, min: u64, max: u64) -> Result<u32, Fault> {
-    if v.as_object().is_some() {
-        return fault("unsupported", at);
-    }
+/// A whole number written out, in `min..=max`.
+fn whole(v: &Value, at: &str, min: i64, max: i64) -> Result<i64, Fault> {
     let Some(number) = v.as_number() else {
         return fault("bad_type", at);
     };
-    match number.as_u64() {
-        Some(n) if (min..=max).contains(&n) => Ok(n as u32),
+    if !number.is_integer() {
+        return fault("bad_value", at);
+    }
+    match number.text.parse::<i64>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
         _ => fault("bad_value", at),
     }
+}
+
+/// A whole number written out, in `min..=max`, where no variable may stand.
+fn int(v: &Value, at: &str, min: u32, max: u32) -> Result<u32, Fault> {
+    Ok(whole(v, at, i64::from(min), i64::from(max))? as u32)
 }
 
 fn boolean(v: &Value, at: &str) -> Result<bool, Fault> {
@@ -501,7 +837,8 @@ fn player_number(s: &str) -> Option<u8> {
     }
 }
 
-/// `neutral`: whether the block can be about the neutral player (it has units, but no stores).
+/// `neutral`: whether the block can be about the neutral player (it has units, but no stores
+/// and no variables).
 fn players(v: &Value, at: &str, neutral: bool) -> Result<Players, Fault> {
     let s = text(v, at)?;
     if let Some(p) = player_number(s) {
@@ -519,6 +856,98 @@ fn players(v: &Value, at: &str, neutral: bool) -> Result<Players, Fault> {
     }
 }
 
+/// One player, not a group.
+fn who(v: &Value, at: &str, neutral: bool) -> Result<Who, Fault> {
+    let s = text(v, at)?;
+    if let Some(p) = player_number(s) {
+        return Ok(Who::P(p));
+    }
+    match s {
+        "Current" => Ok(Who::Current),
+        "Neutral" if neutral => Ok(Who::Neutral),
+        _ => fault("bad_value", at),
+    }
+}
+
+/// A declared variable's place, from its name.
+fn var_index(v: &Value, at: &str, names: &Names) -> Result<u16, Fault> {
+    let name = text(v, at)?;
+    match names.vars.iter().position(|var| var.name == name) {
+        Some(i) => Ok(i as u16),
+        None => fault("unknown_name", at),
+    }
+}
+
+/// A variable to read, from the keys `var` and `player` of `holder` (VAR-03, PLY-02). A
+/// per-player variable without `player` is the current player's.
+fn var_ref(holder: &Value, at: &str, names: &Names) -> Result<VarRef, Fault> {
+    let var = var_index(have(holder, "var"), &format!("{at}/var"), names)?;
+    let player_at = format!("{at}/player");
+    let player = match (
+        names.vars[usize::from(var)].per_player,
+        holder.get("player"),
+    ) {
+        (false, None) => None,
+        (false, Some(_)) => return fault("unknown_field", &player_at),
+        (true, None) => Some(Who::Current),
+        (true, Some(p)) => Some(who(p, &player_at, false)?),
+    };
+    Ok(VarRef { var, player })
+}
+
+/// A variable to change: as [`var_ref`], but `player` may be a group.
+fn var_target(holder: &Value, at: &str, names: &Names) -> Result<VarTarget, Fault> {
+    let var = var_index(have(holder, "var"), &format!("{at}/var"), names)?;
+    let player_at = format!("{at}/player");
+    let players = match (
+        names.vars[usize::from(var)].per_player,
+        holder.get("player"),
+    ) {
+        (false, None) => None,
+        (false, Some(_)) => return fault("unknown_field", &player_at),
+        (true, None) => Some(Players::Current),
+        (true, Some(p)) => Some(players(p, &player_at, false)?),
+    };
+    Ok(VarTarget { var, players })
+}
+
+/// A `UnitRef`: a unit variable's name, or `{"var": name, "player": Player}` (UV-02).
+fn unit_ref(v: &Value, at: &str, names: &Names) -> Result<UnitRef, Fault> {
+    let (name_value, name_at, player) = match v {
+        Value::String(_) => (v, at.to_owned(), None),
+        Value::Object(_) => {
+            keys(v, at, &["var", "player"], &["var"])?;
+            (have(v, "var"), format!("{at}/var"), v.get("player"))
+        }
+        _ => return fault("bad_type", at),
+    };
+    let name = text(name_value, &name_at)?;
+    let Some(var) = names.unit_vars.iter().position(|u| u.name == name) else {
+        return fault("unknown_name", &name_at);
+    };
+    let player_at = format!("{at}/player");
+    let player = match (names.unit_vars[var].per_player, player) {
+        (false, None) => None,
+        (false, Some(_)) => return fault("unknown_field", &player_at),
+        (true, None) => Some(Who::Current),
+        (true, Some(p)) => Some(who(p, &player_at, false)?),
+    };
+    Ok(UnitRef {
+        var: var as u16,
+        player,
+    })
+}
+
+/// An `Int`, `Count` or `Ticks`: a number in `min..=max`, or a variable (NUM-01), whose value is
+/// brought into the range when the block runs.
+fn num(v: &Value, at: &str, min: i64, max: i64, names: &Names) -> Result<Num, Fault> {
+    if v.as_object().is_some() {
+        keys(v, at, &["var", "player"], &["var"])?;
+        return Ok(Num::Var(var_ref(v, at, names)?));
+    }
+    Ok(Num::N(whole(v, at, min, max)?))
+}
+
 const CMP: [(&str, Cmp); 3] = [
     ("atLeast", Cmp::AtLeast),
     ("atMost", Cmp::AtMost),
@@ -530,10 +959,21 @@ const RESOURCE: [(&str, Resource); 4] = [
     ("oil", Resource::Oil),
     ("all", Resource::All),
 ];
-const TICKS_MAX: u64 = (1 << 31) - 1;
-const INT_MAX: u64 = u32::MAX as u64;
+/// `set`, `add`, `subtract`: what a game value takes. A variable takes the other three too.
+const MOD: [(&str, Mod); 6] = [
+    ("set", Mod::Set),
+    ("add", Mod::Add),
+    ("subtract", Mod::Subtract),
+    ("multiply", Mod::Multiply),
+    ("divide", Mod::Divide),
+    ("mod", Mod::Mod),
+];
+const TICKS_MAX: i64 = (1 << 31) - 1;
+const INT_MAX: i64 = u32::MAX as i64;
+/// An `Int` that may be compared to or put in a signed variable.
+const INT_MIN: i64 = i32::MIN as i64;
 
-fn trigger(v: &Value, at: &str, locations: &[Location]) -> Result<Trigger, Fault> {
+fn trigger(v: &Value, at: &str, names: &Names) -> Result<Trigger, Fault> {
     keys(
         v,
         at,
@@ -548,7 +988,7 @@ fn trigger(v: &Value, at: &str, locations: &[Location]) -> Result<Trigger, Fault
         }
     }
     let owners_at = format!("{at}/players");
-    let Some(list) = v.get("players").expect("checked").as_array() else {
+    let Some(list) = have(v, "players").as_array() else {
         return fault("bad_type", &owners_at);
     };
     if list.is_empty() || list.len() > 9 {
@@ -569,8 +1009,8 @@ fn trigger(v: &Value, at: &str, locations: &[Location]) -> Result<Trigger, Fault
             _ => return fault("bad_value", &item_at),
         }
     }
-    let conditions = blocks(v, at, "conditions", 16, locations, condition)?;
-    let actions = blocks(v, at, "actions", 64, locations, action)?;
+    let conditions = blocks(v, at, "conditions", 16, names, condition)?;
+    let actions = blocks(v, at, "actions", 64, names, action)?;
     Ok(Trigger {
         owners,
         conditions,
@@ -583,11 +1023,11 @@ fn blocks<T>(
     at: &str,
     key: &str,
     max: usize,
-    locations: &[Location],
-    read: fn(&Value, &str, &str, &[Location]) -> Result<T, Fault>,
+    names: &Names,
+    read: fn(&Value, &str, &str, &Names) -> Result<T, Fault>,
 ) -> Result<Vec<T>, Fault> {
     let list_at = format!("{at}/{key}");
-    let Some(list) = v.get(key).expect("checked").as_array() else {
+    let Some(list) = have(v, key).as_array() else {
         return fault("bad_type", &list_at);
     };
     if list.len() > max {
@@ -603,25 +1043,13 @@ fn blocks<T>(
             return fault("missing_field", &format!("{block_at}/type"));
         };
         let kind = text(kind, &format!("{block_at}/type"))?;
-        out.push(read(block, &block_at, kind, locations)?);
+        out.push(read(block, &block_at, kind, names)?);
     }
     Ok(out)
 }
 
-/// `block`'s argument `key`, after `args` checked it is there.
-fn arg<'a>(block: &'a Value, key: &str) -> &'a Value {
-    block.get(key).expect("checked by args")
-}
-
-/// A block's keys: `type` and exactly these arguments, all required.
-fn args(block: &Value, at: &str, names: &[&str]) -> Result<(), Fault> {
-    let mut allowed = vec!["type"];
-    allowed.extend_from_slice(names);
-    keys(block, at, &allowed, names)
-}
-
 /// A block's keys: `type`, the `required` arguments and any of the `optional` ones.
-fn args_with(block: &Value, at: &str, required: &[&str], optional: &[&str]) -> Result<(), Fault> {
+fn args(block: &Value, at: &str, required: &[&str], optional: &[&str]) -> Result<(), Fault> {
     let mut allowed = vec!["type"];
     allowed.extend_from_slice(required);
     allowed.extend_from_slice(optional);
@@ -629,16 +1057,32 @@ fn args_with(block: &Value, at: &str, required: &[&str], optional: &[&str]) -> R
 }
 
 /// A `Location`: 0 (anywhere) or a declared id.
-fn location(v: &Value, at: &str, locations: &[Location]) -> Result<u8, Fault> {
+fn location(v: &Value, at: &str, names: &Names) -> Result<u8, Fault> {
     let id = int(v, at, 0, 255)? as u8;
-    if id != 0 && !locations.iter().any(|l| l.id == id) {
+    if id != 0 && !names.locations.iter().any(|l| l.id == id) {
         return fault("unknown_name", at);
     }
     Ok(id)
 }
 
+/// An optional `Location` argument: anywhere when it is left out.
+fn location_or_anywhere(block: &Value, at: &str, names: &Names) -> Result<u8, Fault> {
+    match block.get("location") {
+        None => Ok(0),
+        Some(l) => location(l, &format!("{at}/location"), names),
+    }
+}
+
+/// An optional bool argument that is false when left out.
+fn flag(block: &Value, at: &str, key: &str) -> Result<bool, Fault> {
+    match block.get(key) {
+        None => Ok(false),
+        Some(v) => boolean(v, &format!("{at}/{key}")),
+    }
+}
+
 fn unit_type(v: &Value, at: &str) -> Result<u8, Fault> {
-    Ok(int(v, at, 0, u64::from(UNIT_TYPE_MAX))? as u8)
+    Ok(int(v, at, 0, u32::from(UNIT_TYPE_MAX))? as u8)
 }
 
 fn unit_filter(v: &Value, at: &str) -> Result<UnitFilter, Fault> {
@@ -657,15 +1101,16 @@ fn unit_filter(v: &Value, at: &str) -> Result<UnitFilter, Fault> {
     Ok(UnitFilter::Type(unit_type(v, at)?))
 }
 
-/// A unit selection (UNI-01). The variable form and `where` filters are not read yet.
-fn units(v: &Value, at: &str, locations: &[Location]) -> Result<Units, Fault> {
+/// A unit selection (UNI-01). `where` filters are not read yet.
+fn units(v: &Value, at: &str, names: &Names) -> Result<Units, Fault> {
     if v.as_object().is_none() {
         return fault("bad_type", at);
     }
-    for later in ["var", "where"] {
-        if v.get(later).is_some() {
-            return fault("unsupported", &format!("{at}/{later}"));
-        }
+    if v.get("where").is_some() {
+        return fault("unsupported", &format!("{at}/where"));
+    }
+    if v.get("var").is_some() {
+        return Ok(Units::Var(unit_ref(v, at, names)?));
     }
     keys(
         v,
@@ -673,69 +1118,190 @@ fn units(v: &Value, at: &str, locations: &[Location]) -> Result<Units, Fault> {
         &["count", "unit", "player", "location"],
         &["unit", "player"],
     )?;
-    Ok(Units {
+    Ok(Units::Pick {
         count: match v.get("count") {
-            None => 0,
-            Some(n) => int(n, &format!("{at}/count"), 0, 255)? as u8,
+            None => Num::N(0),
+            Some(n) => num(n, &format!("{at}/count"), 0, 255, names)?,
         },
-        unit: unit_filter(v.get("unit").expect("checked"), &format!("{at}/unit"))?,
-        player: players(
-            v.get("player").expect("checked"),
-            &format!("{at}/player"),
-            true,
-        )?,
-        location: match v.get("location") {
-            None => 0,
-            Some(l) => location(l, &format!("{at}/location"), locations)?,
-        },
+        unit: unit_filter(have(v, "unit"), &format!("{at}/unit"))?,
+        player: players(have(v, "player"), &format!("{at}/player"), true)?,
+        location: location_or_anywhere(v, at, names)?,
     })
 }
 
-fn condition(b: &Value, at: &str, kind: &str, locations: &[Location]) -> Result<Condition, Fault> {
+/// A `Text` with its placeholders resolved (TXT-01): `{name}`, `{name:P1}`, `{{` and `}}`.
+fn template(v: &Value, at: &str, names: &Names) -> Result<Vec<TextPart>, Fault> {
+    let source = text(v, at)?;
+    if !printable(source) {
+        return fault("bad_value", at);
+    }
+    let mut parts = Vec::new();
+    let mut lit = String::new();
+    let mut literal_bytes = 0;
+    let mut rest = source;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("{{").or_else(|| rest.strip_prefix("}}")) {
+            lit.push(c);
+            literal_bytes += 1;
+            rest = after;
+        } else if c == '{' {
+            let Some(end) = rest.find('}') else {
+                return fault("bad_value", at);
+            };
+            let inner = &rest[1..end];
+            let (name, player) = match inner.split_once(':') {
+                Some((name, player)) => (name, Some(player)),
+                None => (inner, None),
+            };
+            let Some(var) = names.vars.iter().position(|v| v.name == name) else {
+                return fault(
+                    if valid_name(name) {
+                        "unknown_name"
+                    } else {
+                        "bad_value"
+                    },
+                    at,
+                );
+            };
+            let player = match (names.vars[var].per_player, player) {
+                (false, None) => None,
+                (true, None) => Some(Who::Current),
+                (true, Some(p)) => match player_number(p) {
+                    Some(p) => Some(Who::P(p)),
+                    None => return fault("bad_value", at),
+                },
+                (false, Some(_)) => return fault("bad_value", at),
+            };
+            if !lit.is_empty() {
+                parts.push(TextPart::Lit(core::mem::take(&mut lit)));
+            }
+            parts.push(TextPart::Var(VarRef {
+                var: var as u16,
+                player,
+            }));
+            rest = &rest[end + 1..];
+        } else if c == '}' {
+            return fault("bad_value", at);
+        } else {
+            lit.push(c);
+            literal_bytes += 1;
+            rest = &rest[1..];
+        }
+    }
+    if literal_bytes > MAX_TEXT {
+        return fault("bad_value", at);
+    }
+    if !lit.is_empty() {
+        parts.push(TextPart::Lit(lit));
+    }
+    Ok(parts)
+}
+
+fn condition(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Condition, Fault> {
     let p = |key: &str| format!("{at}/{key}");
+    let unit = |key: &str| unit_ref(have(b, key), &p(key), names);
     Ok(match kind {
         "cond.always" => {
-            args(b, at, &[])?;
+            args(b, at, &[], &[])?;
             Condition::Always
         }
         "cond.never" => {
-            args(b, at, &[])?;
+            args(b, at, &[], &[])?;
             Condition::Never
         }
         "cond.elapsed" => {
-            args(b, at, &["cmp", "n"])?;
+            args(b, at, &["cmp", "n"], &[])?;
             Condition::Elapsed {
-                cmp: choice(arg(b, "cmp"), &p("cmp"), &CMP)?,
-                n: int(arg(b, "n"), &p("n"), 0, TICKS_MAX)?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, TICKS_MAX, names)?,
             }
         }
         "cond.switch" => {
-            args(b, at, &["switch", "set"])?;
+            args(b, at, &["switch", "set"], &[])?;
             Condition::Switch {
-                switch: int(arg(b, "switch"), &p("switch"), 1, 256)? as u16,
-                set: boolean(arg(b, "set"), &p("set"))?,
+                switch: int(have(b, "switch"), &p("switch"), 1, 256)? as u16,
+                set: boolean(have(b, "set"), &p("set"))?,
+            }
+        }
+        "cond.var" => {
+            args(b, at, &["var", "cmp", "n"], &["player"])?;
+            let var = var_ref(b, at, names)?;
+            let (min, max) = value_range(names.vars[usize::from(var.var)].signed);
+            Condition::Var {
+                var,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), min, max, names)?,
             }
         }
         "cond.accumulate" => {
-            args(b, at, &["player", "cmp", "n", "resource"])?;
+            args(b, at, &["player", "cmp", "n", "resource"], &[])?;
             Condition::Accumulate {
-                player: players(arg(b, "player"), &p("player"), false)?,
-                cmp: choice(arg(b, "cmp"), &p("cmp"), &CMP)?,
-                n: int(arg(b, "n"), &p("n"), 0, INT_MAX)?,
-                resource: choice(arg(b, "resource"), &p("resource"), &RESOURCE)?,
+                player: players(have(b, "player"), &p("player"), false)?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+                resource: choice(have(b, "resource"), &p("resource"), &RESOURCE)?,
             }
         }
         "cond.command" => {
-            args_with(b, at, &["player", "cmp", "n", "unit"], &["location"])?;
+            args(b, at, &["player", "cmp", "n", "unit"], &["location"])?;
             Condition::Command {
-                player: players(arg(b, "player"), &p("player"), true)?,
-                cmp: choice(arg(b, "cmp"), &p("cmp"), &CMP)?,
-                n: int(arg(b, "n"), &p("n"), 0, INT_MAX)?,
-                unit: unit_filter(arg(b, "unit"), &p("unit"))?,
-                location: match b.get("location") {
-                    None => 0,
-                    Some(l) => location(l, &p("location"), locations)?,
-                },
+                player: players(have(b, "player"), &p("player"), true)?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+                unit: unit_filter(have(b, "unit"), &p("unit"))?,
+                location: location_or_anywhere(b, at, names)?,
+            }
+        }
+        "cond.unit.alive" => {
+            args(b, at, &["unit", "alive"], &[])?;
+            Condition::UnitAlive {
+                unit: unit("unit")?,
+                alive: boolean(have(b, "alive"), &p("alive"))?,
+            }
+        }
+        "cond.unit.in" => {
+            args(b, at, &["unit", "location"], &[])?;
+            Condition::UnitIn {
+                unit: unit("unit")?,
+                location: location(have(b, "location"), &p("location"), names)?,
+            }
+        }
+        "cond.unit.type" => {
+            args(b, at, &["unit", "is"], &[])?;
+            Condition::UnitType {
+                unit: unit("unit")?,
+                is: unit_filter(have(b, "is"), &p("is"))?,
+            }
+        }
+        "cond.unit.owner" => {
+            args(b, at, &["unit", "player"], &[])?;
+            Condition::UnitOwner {
+                unit: unit("unit")?,
+                player: players(have(b, "player"), &p("player"), true)?,
+            }
+        }
+        "cond.unit.hp" => {
+            args(b, at, &["unit", "cmp", "n"], &["percent"])?;
+            Condition::UnitHp {
+                unit: unit("unit")?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+                percent: flag(b, at, "percent")?,
+            }
+        }
+        "cond.unit.mana" => {
+            args(b, at, &["unit", "cmp", "n"], &[])?;
+            Condition::UnitMana {
+                unit: unit("unit")?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "cond.unit.same" => {
+            args(b, at, &["unit", "other"], &[])?;
+            Condition::UnitSame {
+                unit: unit("unit")?,
+                other: unit("other")?,
             }
         }
         k if LATER_CONDITIONS.contains(&k) => return fault("unsupported", &p("type")),
@@ -743,32 +1309,159 @@ fn condition(b: &Value, at: &str, kind: &str, locations: &[Location]) -> Result<
     })
 }
 
-fn action(b: &Value, at: &str, kind: &str, locations: &[Location]) -> Result<Action, Fault> {
+/// A `mod` for a game value: `multiply`, `divide` and `mod` are for variables only (VAR-02).
+fn game_mod(b: &Value, at: &str) -> Result<Mod, Fault> {
+    choice(have(b, "mod"), &format!("{at}/mod"), &MOD[..3])
+}
+
+fn from(v: &Value, at: &str, target: &Var, names: &Names) -> Result<From, Fault> {
+    let Some(pairs) = v.as_object() else {
+        return fault("bad_type", at);
+    };
     let p = |key: &str| format!("{at}/{key}");
+    if v.get("var").is_some() {
+        keys(v, at, &["var", "player"], &["var"])?;
+        return Ok(From::Var(var_ref(v, at, names)?));
+    }
+    if let Some(range) = v.get("random") {
+        keys(v, at, &["random"], &[])?;
+        let Some(ends) = range.as_array() else {
+            return fault("bad_type", &p("random"));
+        };
+        if ends.len() != 2 {
+            return fault("bad_value", &p("random"));
+        }
+        let (min, max) = value_range(target.signed);
+        let lo = whole(&ends[0], &format!("{at}/random/0"), min, max)?;
+        let hi = whole(&ends[1], &format!("{at}/random/1"), min, max)?;
+        if lo > hi {
+            return fault("bad_value", &p("random"));
+        }
+        return Ok(From::Random(lo, hi));
+    }
+    if let Some(selection) = v.get("count") {
+        keys(v, at, &["count"], &[])?;
+        return Ok(From::Count(units(selection, &p("count"), names)?));
+    }
+    if let Some(unit) = v.get("unit") {
+        keys(v, at, &["unit", "field"], &["field"])?;
+        const FIELD: [(&str, Field); 6] = [
+            ("hp", Field::Hp),
+            ("mana", Field::Mana),
+            ("x", Field::X),
+            ("y", Field::Y),
+            ("type", Field::Type),
+            ("owner", Field::Owner),
+        ];
+        return Ok(From::Unit(
+            unit_ref(unit, &p("unit"), names)?,
+            choice(have(v, "field"), &p("field"), &FIELD)?,
+        ));
+    }
+    if v.get("mem").is_some() {
+        return fault("unsupported", &p("mem"));
+    }
+    match pairs.first() {
+        Some((key, _)) => fault("unknown_field", &p(key)),
+        None => fault("missing_field", at),
+    }
+}
+
+fn order(b: &Value, at: &str, names: &Names) -> Result<Order, Fault> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Stop,
+        Stand,
+        Move,
+        Patrol,
+        Attack,
+        Follow,
+    }
+    let p = |key: &str| format!("{at}/{key}");
+    let kind = choice(
+        have(b, "order"),
+        &p("order"),
+        &[
+            ("stop", Kind::Stop),
+            ("stand", Kind::Stand),
+            ("move", Kind::Move),
+            ("patrol", Kind::Patrol),
+            ("attack", Kind::Attack),
+            ("follow", Kind::Follow),
+        ],
+    )?;
+    let place = |required| -> Result<u8, Fault> {
+        args(b, at, required, &[])?;
+        location(have(b, "location"), &p("location"), names)
+    };
+    let target = |required| -> Result<UnitRef, Fault> {
+        args(b, at, required, &[])?;
+        unit_ref(have(b, "target"), &p("target"), names)
+    };
+    Ok(match kind {
+        Kind::Stop | Kind::Stand => {
+            args(b, at, &["units", "order"], &[])?;
+            if matches!(kind, Kind::Stop) {
+                Order::Stop
+            } else {
+                Order::Stand
+            }
+        }
+        Kind::Move => Order::Move(place(&["units", "order", "location"])?),
+        Kind::Patrol => Order::Patrol(place(&["units", "order", "location"])?),
+        Kind::Follow => Order::Follow(target(&["units", "order", "target"])?),
+        // Exactly one of a location (attack-move) and a target.
+        Kind::Attack => match (b.get("location").is_some(), b.get("target").is_some()) {
+            (true, true) => return fault("bad_value", &p("target")),
+            (true, false) => Order::AttackAt(place(&["units", "order", "location"])?),
+            (false, true) => Order::AttackUnit(target(&["units", "order", "target"])?),
+            (false, false) => return fault("missing_field", &p("location")),
+        },
+    })
+}
+
+fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Fault> {
+    let p = |key: &str| format!("{at}/{key}");
+    let unit = |key: &str| unit_ref(have(b, key), &p(key), names);
+    let selection = |key: &str| units(have(b, key), &p(key), names);
     Ok(match kind {
         "act.victory" => {
-            args(b, at, &[])?;
+            args(b, at, &[], &[])?;
             Action::Victory
         }
         "act.defeat" => {
-            args(b, at, &[])?;
+            args(b, at, &[], &[])?;
             Action::Defeat
         }
         "act.preserve" => {
-            args(b, at, &[])?;
+            args(b, at, &[], &[])?;
             Action::Preserve
         }
         "act.wait" => {
-            args(b, at, &["n"])?;
-            Action::Wait(int(arg(b, "n"), &p("n"), 0, TICKS_MAX)?)
+            args(b, at, &["n"], &[])?;
+            Action::Wait(num(have(b, "n"), &p("n"), 0, TICKS_MAX, names)?)
         }
         "act.comment" => {
-            args(b, at, &["text"])?;
-            text(arg(b, "text"), &p("text"))?;
+            args(b, at, &["text"], &[])?;
+            text(have(b, "text"), &p("text"))?;
             Action::Comment
         }
+        "act.text" => {
+            args(b, at, &["text"], &["colour", "seconds"])?;
+            Action::Text {
+                text: template(have(b, "text"), &p("text"), names)?,
+                yellow: match b.get("colour") {
+                    None => false,
+                    Some(c) => choice(c, &p("colour"), &[("default", false), ("yellow", true)])?,
+                },
+                seconds: match b.get("seconds") {
+                    None => 8,
+                    Some(n) => int(n, &p("seconds"), 1, 60)? as u8,
+                },
+            }
+        }
         "act.switch" => {
-            args(b, at, &["switch", "do"])?;
+            args(b, at, &["switch", "do"], &[])?;
             const DO: [(&str, SwitchDo); 4] = [
                 ("set", SwitchDo::Set),
                 ("clear", SwitchDo::Clear),
@@ -776,588 +1469,147 @@ fn action(b: &Value, at: &str, kind: &str, locations: &[Location]) -> Result<Act
                 ("random", SwitchDo::Random),
             ];
             Action::Switch {
-                switch: int(arg(b, "switch"), &p("switch"), 1, 256)? as u16,
-                what: choice(arg(b, "do"), &p("do"), &DO)?,
+                switch: int(have(b, "switch"), &p("switch"), 1, 256)? as u16,
+                what: choice(have(b, "do"), &p("do"), &DO)?,
             }
         }
-        "act.resources" => {
-            args(b, at, &["player", "mod", "n", "resource"])?;
-            // `multiply`, `divide` and `mod` are for variables only (VAR-02): a bad value here.
-            const MOD: [(&str, Mod); 3] = [
-                ("set", Mod::Set),
-                ("add", Mod::Add),
-                ("subtract", Mod::Subtract),
-            ];
-            Action::Resources {
-                player: players(arg(b, "player"), &p("player"), false)?,
-                modify: choice(arg(b, "mod"), &p("mod"), &MOD)?,
-                n: int(arg(b, "n"), &p("n"), 0, INT_MAX)?,
-                resource: choice(arg(b, "resource"), &p("resource"), &RESOURCE)?,
+        "act.var" => {
+            args(b, at, &["var", "mod", "n"], &["player"])?;
+            let var = var_target(b, at, names)?;
+            let (min, max) = value_range(names.vars[usize::from(var.var)].signed);
+            Action::Var {
+                var,
+                modify: choice(have(b, "mod"), &p("mod"), &MOD)?,
+                n: num(have(b, "n"), &p("n"), min, max, names)?,
+            }
+        }
+        "act.var.copy" => {
+            args(b, at, &["var", "from"], &["player"])?;
+            let var = var_target(b, at, names)?;
+            Action::VarCopy {
+                var,
+                from: from(
+                    have(b, "from"),
+                    &p("from"),
+                    &names.vars[usize::from(var.var)],
+                    names,
+                )?,
+            }
+        }
+        "act.location" => {
+            args(b, at, &["location", "to"], &[])?;
+            let id = location(have(b, "location"), &p("location"), names)?;
+            // Anywhere is fixed (LOC-01).
+            if id == 0 {
+                return fault("bad_value", &p("location"));
+            }
+            Action::Location {
+                location: id,
+                to: selection("to")?,
             }
         }
         "act.create" => {
-            if b.get("keep").is_some() {
-                return fault("unsupported", &p("keep"));
-            }
-            args(b, at, &["count", "unit", "location", "player"])?;
-            let player = players(arg(b, "player"), &p("player"), false)?;
-            // A `Player`, not a group.
-            if !matches!(player, Players::P(_) | Players::Current) {
-                return fault("bad_value", &p("player"));
-            }
+            args(b, at, &["count", "unit", "location", "player"], &["keep"])?;
             Action::Create {
-                count: int(arg(b, "count"), &p("count"), 1, 255)? as u8,
-                unit: unit_type(arg(b, "unit"), &p("unit"))?,
-                location: location(arg(b, "location"), &p("location"), locations)?,
-                player,
+                count: num(have(b, "count"), &p("count"), 1, 255, names)?,
+                unit: unit_type(have(b, "unit"), &p("unit"))?,
+                location: location(have(b, "location"), &p("location"), names)?,
+                player: who(have(b, "player"), &p("player"), false)?,
+                keep: match b.get("keep") {
+                    None => None,
+                    Some(k) => Some(unit_ref(k, &p("keep"), names)?),
+                },
             }
         }
         "act.kill" => {
-            args(b, at, &["units"])?;
-            Action::Kill(units(arg(b, "units"), &p("units"), locations)?)
+            args(b, at, &["units"], &[])?;
+            Action::Kill(selection("units")?)
+        }
+        "act.remove" => {
+            args(b, at, &["units"], &[])?;
+            Action::Remove(selection("units")?)
+        }
+        "act.move" => {
+            args(b, at, &["units", "location"], &[])?;
+            Action::Move {
+                units: selection("units")?,
+                location: location(have(b, "location"), &p("location"), names)?,
+            }
+        }
+        "act.give" => {
+            args(b, at, &["units", "to"], &[])?;
+            Action::Give {
+                units: selection("units")?,
+                to: who(have(b, "to"), &p("to"), true)?,
+            }
+        }
+        "act.order" => {
+            args(b, at, &["units", "order"], &["location", "target"])?;
+            Action::Order {
+                units: selection("units")?,
+                order: order(b, at, names)?,
+            }
+        }
+        "act.hp" => {
+            args(b, at, &["units", "mod", "n"], &["percent"])?;
+            Action::Hp {
+                units: selection("units")?,
+                modify: game_mod(b, at)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+                percent: flag(b, at, "percent")?,
+            }
+        }
+        "act.mana" => {
+            args(b, at, &["units", "mod", "n"], &[])?;
+            Action::Mana {
+                units: selection("units")?,
+                modify: game_mod(b, at)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "act.resources" => {
+            args(b, at, &["player", "mod", "n", "resource"], &[])?;
+            Action::Resources {
+                player: players(have(b, "player"), &p("player"), false)?,
+                modify: game_mod(b, at)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+                resource: choice(have(b, "resource"), &p("resource"), &RESOURCE)?,
+            }
+        }
+        "act.uvar.set" => {
+            args(b, at, &["var", "pick", "units"], &[])?;
+            const PICK: [(&str, Pick); 5] = [
+                ("first", Pick::First),
+                ("random", Pick::Random),
+                ("nearest", Pick::Nearest),
+                ("mostHp", Pick::MostHp),
+                ("leastHp", Pick::LeastHp),
+            ];
+            Action::UvarSet {
+                var: unit("var")?,
+                pick: choice(have(b, "pick"), &p("pick"), &PICK)?,
+                units: selection("units")?,
+            }
+        }
+        "act.uvar.copy" => {
+            args(b, at, &["var", "from"], &[])?;
+            Action::UvarCopy {
+                var: unit("var")?,
+                from: unit("from")?,
+            }
+        }
+        "act.uvar.clear" => {
+            args(b, at, &["var"], &[])?;
+            Action::UvarClear { var: unit("var")? }
         }
         k if LATER_ACTIONS.contains(&k) => return fault("unsupported", &p("type")),
         _ => return fault("unknown_block", &p("type")),
     })
 }
 
+// `INT_MIN` documents the low end of an `Int` for a signed variable; `value_range` is what the
+// blocks use.
+const _: () = assert!(INT_MIN == i32::MIN as i64);
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn doc(triggers: &str) -> String {
-        format!(r#"{{"format":"war2-triggers","gameRules":"keep","triggers":[{triggers}]}}"#)
-    }
-
-    fn one(conditions: &str, actions: &str) -> String {
-        doc(&format!(
-            r#"{{"players":["P1"],"conditions":[{conditions}],"actions":[{actions}]}}"#
-        ))
-    }
-
-    fn refused(json: &str) -> (&'static str, String) {
-        let f = parse_document(json.as_bytes()).unwrap_err();
-        (f.code, f.pointer)
-    }
-
-    #[test]
-    fn a_document_with_every_block_this_version_runs() {
-        let json = doc(
-            r#"{"name":"Tax","comment":"every so often","players":["P1","P3"],
-                "conditions":[{"type":"cond.always"},{"type":"cond.elapsed","cmp":"atLeast","n":100},
-                              {"type":"cond.switch","switch":256,"set":false},
-                              {"type":"cond.accumulate","player":"Current","cmp":"atMost","n":5000,"resource":"all"}],
-                "actions":[{"type":"act.comment","text":"pay"},
-                           {"type":"act.resources","player":"Humans","mod":"add","n":100,"resource":"gold"},
-                           {"type":"act.switch","switch":1,"do":"toggle"},{"type":"act.wait","n":30},{"type":"act.preserve"}]},
-               {"players":["All"],"conditions":[{"type":"cond.never"}],"actions":[]}"#,
-        );
-        let d = parse_document(json.as_bytes()).unwrap();
-        assert_eq!(d.cycle_ticks, 1);
-        assert_eq!(d.triggers.len(), 2);
-        assert_eq!(d.triggers[0].owners, 0b101);
-        assert_eq!(d.triggers[1].owners, 0xff);
-        assert_eq!(
-            d.triggers[0].conditions[1],
-            Condition::Elapsed {
-                cmp: Cmp::AtLeast,
-                n: 100
-            }
-        );
-        assert_eq!(
-            d.triggers[0].actions[1],
-            Action::Resources {
-                player: Players::Humans,
-                modify: Mod::Add,
-                n: 100,
-                resource: Resource::Gold
-            }
-        );
-        assert_eq!(d.triggers[0].actions[3], Action::Wait(30));
-    }
-
-    #[test]
-    fn the_top_level_is_checked_in_order() {
-        assert_eq!(refused("[]"), ("bad_type", String::new()));
-        assert_eq!(refused("{"), ("not_json", String::new()));
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","format":"x"}"#).0,
-            "not_json"
-        );
-        assert_eq!(
-            refused(r#"{"extra":1}"#),
-            ("unknown_field", "/extra".into())
-        );
-        assert_eq!(
-            refused(r#"{"triggers":[]}"#),
-            ("missing_field", "/format".into())
-        );
-        assert_eq!(
-            refused(r#"{"format":"other"}"#),
-            ("bad_value", "/format".into())
-        );
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","cycleTicks":0,"gameRules":"keep"}"#),
-            ("bad_value", "/cycleTicks".into())
-        );
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","cycleTicks":256,"gameRules":"keep"}"#).0,
-            "bad_value"
-        );
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","gameRules":"keep"}"#),
-            ("missing_field", "/triggers".into())
-        );
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","gameRules":"keep","triggers":[]}"#),
-            ("too_many", "/triggers".into())
-        );
-        let d = parse_document(
-            br#"{"format":"war2-triggers","cycleTicks":255,"gameRules":"keep","requires":[],"switches":[{"id":1,"name":"Gate"}],
-                 "triggers":[{"players":["P8"],"conditions":[],"actions":[]}]}"#,
-        )
-        .unwrap();
-        assert_eq!((d.cycle_ticks, d.triggers[0].owners), (255, 0x80));
-        assert!(!d.rules_off);
-    }
-
-    #[test]
-    fn the_games_own_rules_are_off_unless_the_document_keeps_them() {
-        let with = |rules: &str| {
-            format!(
-                r#"{{"format":"war2-triggers"{rules},"triggers":[{{"players":["P1"],"conditions":[],"actions":[{{"type":"act.victory"}},{{"type":"act.defeat"}}]}}]}}"#
-            )
-        };
-        let d = parse_document(with("").as_bytes()).unwrap();
-        assert!(d.rules_off);
-        assert_eq!(d.triggers[0].actions, [Action::Victory, Action::Defeat]);
-        assert!(
-            parse_document(with(r#","gameRules":"off""#).as_bytes())
-                .unwrap()
-                .rules_off
-        );
-        assert!(
-            !parse_document(with(r#","gameRules":"keep""#).as_bytes())
-                .unwrap()
-                .rules_off
-        );
-        assert_eq!(
-            refused(&with(r#","gameRules":"both""#)),
-            ("bad_value", "/gameRules".into())
-        );
-        assert_eq!(
-            refused(&with(r#","gameRules":1"#)),
-            ("bad_type", "/gameRules".into())
-        );
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.victory","n":1}"#)),
-            ("unknown_field", "/triggers/0/actions/0/n".into())
-        );
-    }
-
-    #[test]
-    fn what_this_version_does_not_run_is_refused_as_unsupported_with_its_place() {
-        let with = |extra: &str| {
-            format!(r#"{{"format":"war2-triggers","gameRules":"keep",{extra},"triggers":[]}}"#)
-        };
-        assert_eq!(
-            refused(&with(r#""briefing":{"text":"x","background":"human"}"#)),
-            ("unsupported", "/briefing".into())
-        );
-        assert_eq!(
-            refused(&with(r#""vars":[{"name":"score"}]"#)),
-            ("unsupported", "/vars/0".into())
-        );
-        assert_eq!(
-            refused(&with(r#""requires":["timer"]"#)),
-            ("unsupported", "/requires/0".into())
-        );
-        assert_eq!(refused(&with(r#""vars":{}"#)), ("bad_type", "/vars".into()));
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.text","text":"hi"}"#)),
-            ("unsupported", "/triggers/0/actions/0/type".into())
-        );
-        assert_eq!(
-            refused(&one(
-                r#"{"type":"cond.kills","player":"P1","cmp":"atLeast","n":1,"of":"units"}"#,
-                ""
-            ))
-            .0,
-            "unsupported"
-        );
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.dance"}"#)),
-            ("unknown_block", "/triggers/0/actions/0/type".into())
-        );
-        assert_eq!(
-            refused(&one(r#"{"type":"cond.dance"}"#, "")).0,
-            "unknown_block"
-        );
-        // A value reference and the alliance groups.
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.wait","n":{"var":"score"}}"#)),
-            ("unsupported", "/triggers/0/actions/0/n".into())
-        );
-        assert_eq!(
-            refused(&one(
-                "",
-                r#"{"type":"act.resources","player":"Foes","mod":"set","n":0,"resource":"gold"}"#
-            )),
-            ("unsupported", "/triggers/0/actions/0/player".into())
-        );
-    }
-
-    #[test]
-    fn blocks_are_checked_key_by_key() {
-        let a = "/triggers/0/actions/0";
-        let c = "/triggers/0/conditions/0";
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.wait"}"#)),
-            ("missing_field", format!("{a}/n"))
-        );
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.wait","n":1,"x":2}"#)),
-            ("unknown_field", format!("{a}/x"))
-        );
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.wait","n":"1"}"#)),
-            ("bad_type", format!("{a}/n"))
-        );
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.wait","n":1.5}"#)),
-            ("bad_value", format!("{a}/n"))
-        );
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.wait","n":2147483648}"#)),
-            ("bad_value", format!("{a}/n"))
-        );
-        assert_eq!(
-            refused(&one("", r#"{"n":1}"#)),
-            ("missing_field", format!("{a}/type"))
-        );
-        assert_eq!(refused(&one("", r#"7"#)), ("bad_type", a.to_owned()));
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.switch","switch":257,"do":"set"}"#)),
-            ("bad_value", format!("{a}/switch"))
-        );
-        assert_eq!(
-            refused(&one("", r#"{"type":"act.switch","switch":1,"do":"flip"}"#)),
-            ("bad_value", format!("{a}/do"))
-        );
-        assert_eq!(
-            refused(&one(
-                "",
-                r#"{"type":"act.resources","player":"P1","mod":"multiply","n":2,"resource":"gold"}"#
-            )),
-            ("bad_value", format!("{a}/mod"))
-        );
-        assert_eq!(
-            refused(&one(
-                "",
-                r#"{"type":"act.resources","player":"Neutral","mod":"set","n":2,"resource":"gold"}"#
-            )),
-            ("bad_value", format!("{a}/player"))
-        );
-        assert_eq!(
-            refused(&one(r#"{"type":"cond.switch","switch":0,"set":true}"#, "")),
-            ("bad_value", format!("{c}/switch"))
-        );
-        assert_eq!(
-            refused(&one(r#"{"type":"cond.switch","switch":1,"set":1}"#, "")),
-            ("bad_type", format!("{c}/set"))
-        );
-        assert_eq!(
-            refused(&one(r#"{"type":"cond.elapsed","cmp":"over","n":1}"#, "")),
-            ("bad_value", format!("{c}/cmp"))
-        );
-        assert_eq!(
-            refused(&one(r#"{"type":"cond.always","n":1}"#, "")),
-            ("unknown_field", format!("{c}/n"))
-        );
-    }
-
-    #[test]
-    fn a_trigger_names_its_players() {
-        let t = |players: &str| {
-            doc(&format!(
-                r#"{{"players":{players},"conditions":[],"actions":[]}}"#
-            ))
-        };
-        assert_eq!(
-            refused(&t("[]")),
-            ("too_many", "/triggers/0/players".into())
-        );
-        assert_eq!(
-            refused(&t(r#"["P9"]"#)),
-            ("bad_value", "/triggers/0/players/0".into())
-        );
-        assert_eq!(
-            refused(&t(r#"["P1","P1"]"#)),
-            ("bad_value", "/triggers/0/players/1".into())
-        );
-        assert_eq!(refused(&t(r#"["Current"]"#)).0, "bad_value");
-        assert_eq!(
-            refused(&t(r#""P1""#)),
-            ("bad_type", "/triggers/0/players".into())
-        );
-        assert_eq!(
-            refused(&doc(r#"{"players":["P1"],"conditions":[]}"#)),
-            ("missing_field", "/triggers/0/actions".into())
-        );
-        assert_eq!(
-            refused(&doc(
-                r#"{"players":["P1"],"conditions":[],"actions":[],"x":1}"#
-            ))
-            .0,
-            "unknown_field"
-        );
-        let many = vec![r#"{"type":"cond.always"}"#; 17].join(",");
-        assert_eq!(
-            refused(&one(&many, "")),
-            ("too_many", "/triggers/0/conditions".into())
-        );
-    }
-
-    #[test]
-    fn the_section_header_comes_first() {
-        let json = one("", "");
-        let section = |format: u16, flags: u16, length: u32| {
-            let mut out = b"W2TR".to_vec();
-            out.extend_from_slice(&format.to_le_bytes());
-            out.extend_from_slice(&flags.to_le_bytes());
-            out.extend_from_slice(&length.to_le_bytes());
-            out.extend_from_slice(json.as_bytes());
-            out
-        };
-        let len = json.len() as u32;
-        assert!(parse_section(&section(1, 0, len)).is_ok());
-        assert_eq!(
-            parse_section(&section(2, 0, len)).unwrap_err().code,
-            "bad_version"
-        );
-        assert_eq!(
-            parse_section(&section(0, 0, len)).unwrap_err().code,
-            "bad_version"
-        );
-        assert_eq!(
-            parse_section(&section(1, 1, len)).unwrap_err().code,
-            "bad_section"
-        );
-        assert_eq!(
-            parse_section(&section(1, 0, len + 1)).unwrap_err().code,
-            "bad_section"
-        );
-        assert_eq!(parse_section(b"W2TR").unwrap_err().code, "bad_section");
-        assert_eq!(parse_section(&[b'x'; 40]).unwrap_err().code, "bad_section");
-    }
-    fn with_locations(conditions: &str, actions: &str) -> String {
-        format!(
-            r#"{{"format":"war2-triggers","locations":[{{"id":1,"name":"Gate","rect":[10,20,14,24],"layers":["land"]}},{{"id":200,"name":"Sky","rect":[0,0,128,128],"layers":["air","sea"]}}],"triggers":[{{"players":["P1"],"conditions":[{conditions}],"actions":[{actions}]}}]}}"#
-        )
-    }
-
-    #[test]
-    fn locations_and_the_unit_blocks_are_read() {
-        let json = with_locations(
-            r#"{"type":"cond.command","player":"Neutral","cmp":"atLeast","n":2,"unit":"buildings","location":1},
-               {"type":"cond.command","player":"Current","cmp":"exactly","n":0,"unit":7}"#,
-            r#"{"type":"act.create","count":3,"unit":0,"location":200,"player":"P2"},
-               {"type":"act.kill","units":{"unit":"men","player":"All"}},
-               {"type":"act.kill","units":{"count":2,"unit":"workers","player":"Neutral","location":1}}"#,
-        );
-        let d = parse_document(json.as_bytes()).unwrap();
-        assert_eq!(
-            d.locations[0],
-            Location {
-                id: 1,
-                left: 10,
-                top: 20,
-                right: 14,
-                bottom: 24,
-                layers: LAND
-            }
-        );
-        assert_eq!(d.locations[1].layers, AIR | SEA);
-        let t = &d.triggers[0];
-        assert_eq!(
-            t.conditions[0],
-            Condition::Command {
-                player: Players::Neutral,
-                cmp: Cmp::AtLeast,
-                n: 2,
-                unit: UnitFilter::Buildings,
-                location: 1
-            }
-        );
-        assert_eq!(
-            t.conditions[1],
-            Condition::Command {
-                player: Players::Current,
-                cmp: Cmp::Exactly,
-                n: 0,
-                unit: UnitFilter::Type(7),
-                location: 0
-            }
-        );
-        assert_eq!(
-            t.actions[0],
-            Action::Create {
-                count: 3,
-                unit: 0,
-                location: 200,
-                player: Players::P(1)
-            }
-        );
-        assert_eq!(
-            t.actions[1],
-            Action::Kill(Units {
-                count: 0,
-                unit: UnitFilter::Men,
-                player: Players::All,
-                location: 0
-            })
-        );
-        assert_eq!(
-            t.actions[2],
-            Action::Kill(Units {
-                count: 2,
-                unit: UnitFilter::Workers,
-                player: Players::Neutral,
-                location: 1
-            })
-        );
-    }
-
-    #[test]
-    fn locations_are_checked() {
-        let with = |location: &str| {
-            refused(&format!(
-                r#"{{"format":"war2-triggers","locations":[{{"id":1,"name":"a","rect":[0,0,1,1]}},{location}],"triggers":[]}}"#
-            ))
-        };
-        assert_eq!(
-            with(r#"{"id":1,"name":"b","rect":[0,0,1,1]}"#),
-            ("bad_value", "/locations/1/id".into())
-        );
-        assert_eq!(
-            with(r#"{"id":0,"name":"b","rect":[0,0,1,1]}"#),
-            ("bad_value", "/locations/1/id".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"name":"","rect":[0,0,1,1]}"#),
-            ("bad_value", "/locations/1/name".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"rect":[0,0,1,1]}"#),
-            ("missing_field", "/locations/1/name".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"name":"b","rect":[0,0,1]}"#),
-            ("bad_value", "/locations/1/rect".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"name":"b","rect":[5,0,5,1]}"#),
-            ("bad_value", "/locations/1/rect".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"name":"b","rect":[0,0,129,1]}"#),
-            ("bad_value", "/locations/1/rect/2".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"name":"b","rect":[0,0,1,1],"layers":[]}"#),
-            ("bad_value", "/locations/1/layers".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"name":"b","rect":[0,0,1,1],"layers":["lava"]}"#),
-            ("bad_value", "/locations/1/layers/0".into())
-        );
-        assert_eq!(
-            with(r#"{"id":2,"name":"b","rect":[0,0,1,1],"z":1}"#),
-            ("unknown_field", "/locations/1/z".into())
-        );
-    }
-
-    #[test]
-    fn unit_blocks_are_checked() {
-        let a = "/triggers/0/actions/0";
-        let c = "/triggers/0/conditions/0";
-        let cond = |rest: &str| {
-            refused(&with_locations(
-                &format!(r#"{{"type":"cond.command",{rest}}}"#),
-                "",
-            ))
-        };
-        let act = |block: &str| refused(&with_locations("", block));
-        assert_eq!(
-            cond(r#""player":"P1","cmp":"atLeast","n":1,"unit":"men","location":2"#),
-            ("unknown_name", format!("{c}/location"))
-        );
-        assert_eq!(
-            cond(r#""player":"P1","cmp":"atLeast","n":1,"unit":110"#),
-            ("bad_value", format!("{c}/unit"))
-        );
-        assert_eq!(
-            cond(r#""player":"P1","cmp":"atLeast","n":1,"unit":"heroes""#),
-            ("bad_value", format!("{c}/unit"))
-        );
-        assert_eq!(
-            cond(r#""player":"P1","cmp":"atLeast","n":1"#),
-            ("missing_field", format!("{c}/unit"))
-        );
-        assert_eq!(
-            cond(r#""player":"Foes","cmp":"atLeast","n":1,"unit":"any""#),
-            ("unsupported", format!("{c}/player"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.create","count":0,"unit":0,"location":1,"player":"P1"}"#),
-            ("bad_value", format!("{a}/count"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.create","count":1,"unit":"men","location":1,"player":"P1"}"#),
-            ("bad_type", format!("{a}/unit"))
-        );
-        for group in ["All", "Neutral", "Humans"] {
-            assert_eq!(
-                act(&format!(
-                    r#"{{"type":"act.create","count":1,"unit":0,"location":1,"player":"{group}"}}"#
-                )),
-                ("bad_value", format!("{a}/player")),
-                "{group}"
-            );
-        }
-        assert_eq!(
-            act(
-                r#"{"type":"act.create","count":1,"unit":0,"location":1,"player":"P1","keep":"Hero"}"#
-            ),
-            ("unsupported", format!("{a}/keep"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.create","count":1,"unit":0,"player":"P1"}"#),
-            ("missing_field", format!("{a}/location"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.kill","units":{"var":"Hero"}}"#),
-            ("unsupported", format!("{a}/units/var"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.kill","units":{"unit":"any","player":"P1","where":[]}}"#),
-            ("unsupported", format!("{a}/units/where"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.kill","units":{"unit":"any"}}"#),
-            ("missing_field", format!("{a}/units/player"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.kill","units":{"unit":"any","player":"P1","count":256}}"#),
-            ("bad_value", format!("{a}/units/count"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.kill","units":7}"#),
-            ("bad_type", format!("{a}/units"))
-        );
-        assert_eq!(
-            act(r#"{"type":"act.remove","units":{"unit":"any","player":"P1"}}"#),
-            ("unsupported", format!("{a}/type"))
-        );
-    }
-}
+mod tests;

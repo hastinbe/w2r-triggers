@@ -5,8 +5,8 @@
 //! game state it asks for, and the order is fixed (players 0 to 7, then document order).
 
 use crate::doc::{
-    Action, Condition, Document, Location, Mod, NEUTRAL, Players, Resource, SwitchDo, UnitFilter,
-    Units,
+    Action, Condition, Document, Field, From, MAX_TEXT, Mod, NEUTRAL, Num, Order, Pick, Players,
+    Resource, SwitchDo, TextPart, UnitFilter, UnitRef, Units, Var, VarRef, VarTarget, Who,
 };
 
 /// The three stored resources, in the order [`Game::resource`] numbers them.
@@ -19,6 +19,8 @@ pub const OIL: usize = 2;
 pub struct Unit {
     /// Its place in the game's unit array.
     pub slot: u16,
+    /// Its creation serial: with the slot, what a unit variable holds (UV-01).
+    pub serial: u32,
     /// Its unit type id.
     pub kind: u8,
     /// 0 to 7, or 15 for the neutral player.
@@ -28,6 +30,8 @@ pub struct Unit {
     pub y: u8,
     /// One of [`crate::doc::LAND`], [`crate::doc::SEA`], [`crate::doc::AIR`]; a building is land.
     pub layer: u8,
+    pub hp: u16,
+    pub mana: u8,
     /// Built or trained to the end; a building under construction is not.
     pub finished: bool,
     /// Inside a transport or a building.
@@ -42,18 +46,37 @@ pub struct UnitKind {
     pub height: u8,
     pub building: bool,
     pub worker: bool,
+    pub max_hp: u16,
+    /// Units of the type have mana.
+    pub mana: bool,
 }
 
 /// What the engine needs from the game. Players are 0 to 7.
 pub trait Game {
     /// Calls `each` for every living unit, in unit-array order (DET-02).
     fn units(&self, each: &mut dyn FnMut(&Unit));
+    /// The living unit in the slot.
+    fn unit(&self, slot: u16) -> Option<Unit>;
     fn unit_kind(&self, kind: u8) -> UnitKind;
     /// Kills the unit in the slot as combat would, with no killer.
     fn kill(&mut self, slot: u16);
-    /// Creates a unit for `owner` on the free tile nearest to the one given, as the game places a
-    /// trained unit. False when it made none.
-    fn create(&mut self, x: u8, y: u8, kind: u8, owner: u8) -> bool;
+    /// Creates a unit for `owner` on the free place nearest to the tile given. The new unit's
+    /// slot, or `None` when it made none.
+    fn create(&mut self, x: u8, y: u8, kind: u8, owner: u8) -> Option<u16>;
+    /// Takes the unit out of the game with no death: no body, no sound.
+    fn remove(&mut self, slot: u16);
+    /// Puts the unit on the free tile nearest to the one given, where its kind can stand. False
+    /// when it stays where it was.
+    fn relocate(&mut self, slot: u16, x: u8, y: u8) -> bool;
+    /// Changes the unit's owner through the game.
+    fn give(&mut self, slot: u16, owner: u8);
+    /// Gives the unit a game order toward a tile, or toward the unit in slot `target`.
+    fn order(&mut self, slot: u16, order: u8, x: u8, y: u8, target: Option<u16>);
+    fn set_hp(&mut self, slot: u16, hp: u16);
+    fn set_mana(&mut self, slot: u16, mana: u8);
+    /// Shows a text on the message line of the machine whose local player is `player`, and
+    /// nowhere else (TXT-02). It changes no game state.
+    fn text(&mut self, player: u8, text: &str, yellow: bool, seconds: u8);
     /// The map's width and height in tiles.
     fn map_side(&self) -> u8;
     /// The player's slot is in use, by a human, a computer or a passive computer.
@@ -69,6 +92,19 @@ pub trait Game {
     /// The game's synced random seed, read once at the start (DET-03).
     fn seed(&self) -> u32;
 }
+
+/// A location as the match has it: `act.location` can move one off the map (LOC-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    layers: u8,
+}
+
+/// What a unit variable holds (UV-01): a slot and the serial of the unit that was in it.
+type Held = Option<(u16, u32)>;
 
 /// One trigger as one player runs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +127,10 @@ pub struct Engine {
     cycle_in: i64,
     switches: [bool; 256],
     /// By id; 0, anywhere, is never set (LOC-01).
-    locations: [Option<Location>; 256],
+    locations: [Option<Rect>; 256],
+    /// By the variable's place in the document; a global one uses entry 0.
+    vars: Vec<[u32; 8]>,
+    unit_vars: Vec<[Held; 8]>,
     rng: u32,
     finished: [bool; 8],
     /// What this cycle's actions decided for each player: `Some(true)` is a victory.
@@ -110,10 +149,18 @@ impl Engine {
     pub fn new(doc: Document) -> Self {
         let mut locations = [None; 256];
         for location in &doc.locations {
-            locations[usize::from(location.id)] = Some(*location);
+            locations[usize::from(location.id)] = Some(Rect {
+                left: i32::from(location.left),
+                top: i32::from(location.top),
+                right: i32::from(location.right),
+                bottom: i32::from(location.bottom),
+                layers: location.layers,
+            });
         }
         Engine {
             locations,
+            vars: doc.vars.iter().map(|v| [v.initial; 8]).collect(),
+            unit_vars: vec![[None; 8]; doc.unit_vars.len()],
             doc,
             started: false,
             lists: Default::default(),
@@ -150,6 +197,18 @@ impl Engine {
 
     pub fn switch(&self, id: u16) -> bool {
         self.switches[usize::from(id) - 1]
+    }
+
+    /// A variable's value by name: `player`'s for a per-player one. For tests and the log.
+    pub fn var(&self, name: &str, player: u8) -> Option<i64> {
+        let index = self.doc.vars.iter().position(|v| v.name == name)?;
+        let var = &self.doc.vars[index];
+        let entry = if var.per_player {
+            usize::from(player & 7)
+        } else {
+            0
+        };
+        Some(as_number(var, self.vars[index][entry]))
     }
 
     /// RUN-02: the first step of the match.
@@ -305,6 +364,68 @@ impl Engine {
         }
     }
 
+    /// One player, from a `Player` value.
+    fn one(current: u8, who: Who) -> u8 {
+        match who {
+            Who::P(p) => p,
+            Who::Current => current,
+            Who::Neutral => NEUTRAL,
+        }
+    }
+
+    fn read(&self, current: u8, at: VarRef) -> i64 {
+        let var = &self.doc.vars[usize::from(at.var)];
+        let entry = at
+            .player
+            .map_or(0, |who| usize::from(Self::one(current, who) & 7));
+        as_number(var, self.vars[usize::from(at.var)][entry])
+    }
+
+    /// NUM-01: the number written, or the variable's value now.
+    fn value(&self, current: u8, n: Num) -> i64 {
+        match n {
+            Num::N(n) => n,
+            Num::Var(at) => self.read(current, at),
+        }
+    }
+
+    /// An `Int` for a game value: 0 to 2^32-1.
+    fn amount(&self, current: u8, n: Num) -> u32 {
+        self.value(current, n).clamp(0, i64::from(u32::MAX)) as u32
+    }
+
+    /// The entries of a variable an action changes (VAR-03).
+    fn targets(&self, game: &dyn Game, current: u8, target: VarTarget) -> Vec<usize> {
+        match target.players {
+            None => vec![0],
+            Some(group) => self
+                .players(game, current, group)
+                .iter()
+                .map(|&p| usize::from(p & 7))
+                .collect(),
+        }
+    }
+
+    fn held(&self, current: u8, at: UnitRef) -> Held {
+        let entry = at
+            .player
+            .map_or(0, |who| usize::from(Self::one(current, who) & 7));
+        self.unit_vars[usize::from(at.var)][entry]
+    }
+
+    fn hold(&mut self, current: u8, at: UnitRef, unit: Held) {
+        let entry = at
+            .player
+            .map_or(0, |who| usize::from(Self::one(current, who) & 7));
+        self.unit_vars[usize::from(at.var)][entry] = unit;
+    }
+
+    /// UV-01: the unit a variable holds, while that slot's unit is alive and has that serial.
+    fn unit_of(&self, game: &dyn Game, current: u8, at: UnitRef) -> Option<Unit> {
+        let (slot, serial) = self.held(current, at)?;
+        game.unit(slot).filter(|unit| unit.serial == serial)
+    }
+
     /// LOC-02: any tile of the unit's footprint is inside the rectangle, and its layer is one of
     /// the location's. A unit inside a transport or a building is in no location. Location 0 is
     /// anywhere, and there a unit inside something counts too.
@@ -316,11 +437,21 @@ impl Engine {
             return false;
         }
         let kind = game.unit_kind(unit.kind);
-        let (x, y) = (u16::from(unit.x), u16::from(unit.y));
-        x < u16::from(l.right)
-            && x + u16::from(kind.width.max(1)) > u16::from(l.left)
-            && y < u16::from(l.bottom)
-            && y + u16::from(kind.height.max(1)) > u16::from(l.top)
+        let (x, y) = (i32::from(unit.x), i32::from(unit.y));
+        x < l.right
+            && x + i32::from(kind.width.max(1)) > l.left
+            && y < l.bottom
+            && y + i32::from(kind.height.max(1)) > l.top
+    }
+
+    fn fits(game: &dyn Game, unit: &Unit, filter: UnitFilter) -> bool {
+        match filter {
+            UnitFilter::Type(kind) => unit.kind == kind,
+            UnitFilter::Any => true,
+            UnitFilter::Men => !game.unit_kind(unit.kind).building,
+            UnitFilter::Buildings => game.unit_kind(unit.kind).building,
+            UnitFilter::Workers => game.unit_kind(unit.kind).worker,
+        }
     }
 
     /// The living units of `owners` that match the filter and are in the location, in unit-array
@@ -334,17 +465,10 @@ impl Engine {
     ) -> Vec<Unit> {
         let mut found = Vec::new();
         game.units(&mut |unit| {
-            if !owners.contains(&unit.owner) {
-                return;
-            }
-            let fits = match filter {
-                UnitFilter::Type(kind) => unit.kind == kind,
-                UnitFilter::Any => true,
-                UnitFilter::Men => !game.unit_kind(unit.kind).building,
-                UnitFilter::Buildings => game.unit_kind(unit.kind).building,
-                UnitFilter::Workers => game.unit_kind(unit.kind).worker,
-            };
-            if fits && self.is_in(game, unit, location) {
+            if owners.contains(&unit.owner)
+                && Self::fits(game, unit, filter)
+                && self.is_in(game, unit, location)
+            {
                 found.push(*unit);
             }
         });
@@ -354,51 +478,92 @@ impl Engine {
     /// A selection for an action (UNI-01, UNI-02): finished or not, the first `count`. A unit
     /// inside a transport or a building is left out, anywhere included.
     fn selection(&self, game: &dyn Game, current: u8, units: Units) -> Vec<Unit> {
-        let owners = self.players(game, current, units.player);
-        let mut found = self.matching(game, &owners, units.unit, units.location);
-        found.retain(|unit| !unit.inside);
-        if units.count != 0 {
-            found.truncate(usize::from(units.count));
+        match units {
+            Units::Var(at) => self
+                .unit_of(game, current, at)
+                .filter(|unit| !unit.inside)
+                .into_iter()
+                .collect(),
+            Units::Pick {
+                count,
+                unit,
+                player,
+                location,
+            } => {
+                let owners = self.players(game, current, player);
+                let mut found = self.matching(game, &owners, unit, location);
+                found.retain(|unit| !unit.inside);
+                let count = self.value(current, count).clamp(0, 255) as usize;
+                if count != 0 {
+                    found.truncate(count);
+                }
+                found
+            }
         }
-        found
     }
 
     /// LOC-03: the middle of a location; of the map for anywhere.
-    fn center(&self, game: &dyn Game, location: u8) -> (u8, u8) {
+    fn center(&self, game: &dyn Game, location: u8) -> (i32, i32) {
         match self.locations[usize::from(location)] {
             Some(l) => (
-                ((u16::from(l.left) + u16::from(l.right)) / 2) as u8,
-                ((u16::from(l.top) + u16::from(l.bottom)) / 2) as u8,
+                (l.left + l.right).div_euclid(2),
+                (l.top + l.bottom).div_euclid(2),
             ),
-            None => (game.map_side() / 2, game.map_side() / 2),
+            None => {
+                let middle = i32::from(game.map_side() / 2);
+                (middle, middle)
+            }
+        }
+    }
+
+    /// The centre as a tile of the map: a location moved off the map gives the nearest tile.
+    fn center_tile(&self, game: &dyn Game, location: u8) -> (u8, u8) {
+        let (x, y) = self.center(game, location);
+        let last = i32::from(game.map_side().max(1)) - 1;
+        (x.clamp(0, last) as u8, y.clamp(0, last) as u8)
+    }
+
+    /// UNI-03: `floor(hp * 100 / max)`.
+    fn hp_percent(game: &dyn Game, unit: &Unit) -> i64 {
+        let max = i64::from(game.unit_kind(unit.kind).max_hp.max(1));
+        i64::from(unit.hp) * 100 / max
+    }
+
+    /// A unit's mana; 0 for a type that has none.
+    fn mana(game: &dyn Game, unit: &Unit) -> i64 {
+        if game.unit_kind(unit.kind).mana {
+            i64::from(unit.mana)
+        } else {
+            0
         }
     }
 
     fn holds(&self, game: &dyn Game, current: u8, condition: &Condition) -> bool {
+        // UV-04: a condition on an empty unit variable is false.
+        let unit = |at: UnitRef| self.unit_of(game, current, at);
         match *condition {
             Condition::Always => true,
             Condition::Never => false,
-            Condition::Elapsed { cmp, n } => cmp.holds(u64::from(self.elapsed), u64::from(n)),
+            Condition::Elapsed { cmp, n } => {
+                cmp.holds(i64::from(self.elapsed), self.value(current, n))
+            }
             Condition::Switch { switch, set } => self.switch(switch) == set,
+            Condition::Var { var, cmp, n } => {
+                cmp.holds(self.read(current, var), self.value(current, n))
+            }
             Condition::Accumulate {
                 player,
                 cmp,
                 n,
                 resource,
             } => {
-                let kinds: &[usize] = match resource {
-                    Resource::Gold => &[GOLD],
-                    Resource::Lumber => &[LUMBER],
-                    Resource::Oil => &[OIL],
-                    Resource::All => &[GOLD, LUMBER, OIL],
-                };
-                let total: u64 = self
+                let total: i64 = self
                     .players(game, current, player)
                     .iter()
-                    .flat_map(|&p| kinds.iter().map(move |&k| (p, k)))
-                    .map(|(p, k)| u64::from(game.resource(p, k)))
+                    .flat_map(|&p| stores(resource).iter().map(move |&k| (p, k)))
+                    .map(|(p, k)| i64::from(game.resource(p, k)))
                     .sum();
-                cmp.holds(total, u64::from(n))
+                cmp.holds(total, self.value(current, n))
             }
             Condition::Command {
                 player,
@@ -414,9 +579,82 @@ impl Engine {
                     .iter()
                     .filter(|unit| unit.finished)
                     .count();
-                cmp.holds(count as u64, u64::from(n))
+                cmp.holds(count as i64, self.value(current, n))
+            }
+            Condition::UnitAlive { unit: at, alive } => unit(at).is_some() == alive,
+            Condition::UnitIn { unit: at, location } => {
+                unit(at).is_some_and(|u| self.is_in(game, &u, location))
+            }
+            Condition::UnitType { unit: at, is } => {
+                unit(at).is_some_and(|u| Self::fits(game, &u, is))
+            }
+            Condition::UnitOwner { unit: at, player } => {
+                unit(at).is_some_and(|u| self.players(game, current, player).contains(&u.owner))
+            }
+            Condition::UnitHp {
+                unit: at,
+                cmp,
+                n,
+                percent,
+            } => unit(at).is_some_and(|u| {
+                let have = if percent {
+                    Self::hp_percent(game, &u)
+                } else {
+                    i64::from(u.hp)
+                };
+                cmp.holds(have, self.value(current, n))
+            }),
+            Condition::UnitMana { unit: at, cmp, n } => {
+                unit(at).is_some_and(|u| cmp.holds(Self::mana(game, &u), self.value(current, n)))
+            }
+            Condition::UnitSame { unit: at, other } => match (unit(at), unit(other)) {
+                (Some(a), Some(b)) => a.slot == b.slot,
+                _ => false,
+            },
+        }
+    }
+
+    /// TXT-01: the text with each variable printed in decimal, cut at 199 bytes.
+    fn print(&self, current: u8, parts: &[TextPart]) -> String {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                TextPart::Lit(s) => out.push_str(s),
+                TextPart::Var(at) => out.push_str(&self.read(current, *at).to_string()),
             }
         }
+        // Printable ASCII only, so any byte index is a character boundary.
+        out.truncate(MAX_TEXT);
+        out
+    }
+
+    /// UV-05.
+    fn pick(&mut self, game: &dyn Game, current: u8, pick: Pick, units: Units) -> Held {
+        let found = self.selection(game, current, units);
+        let chosen = match pick {
+            Pick::First => found.first(),
+            Pick::Random if found.is_empty() => None,
+            Pick::Random => found.get(self.next_random() as usize % found.len()),
+            Pick::Nearest => {
+                let location = match units {
+                    Units::Pick { location, .. } => location,
+                    Units::Var(_) => 0,
+                };
+                let (cx, cy) = self.center(game, location);
+                // `min_by_key` keeps the first of equals: ties go to unit-array order.
+                found.iter().min_by_key(|u| {
+                    let (dx, dy) = (
+                        i64::from(u.x) - i64::from(cx),
+                        i64::from(u.y) - i64::from(cy),
+                    );
+                    dx * dx + dy * dy
+                })
+            }
+            // `max_by_key` keeps the last of equals, so the list is walked backwards.
+            Pick::MostHp => found.iter().rev().max_by_key(|u| u.hp),
+            Pick::LeastHp => found.iter().min_by_key(|u| u.hp),
+        };
+        chosen.map(|u| (u.slot, u.serial))
     }
 
     fn exec(&mut self, game: &mut dyn Game, current: u8, at: usize, action: &Action) -> Flow {
@@ -426,29 +664,6 @@ impl Engine {
             Action::Victory => self.results[list] = Some(true),
             Action::Defeat => self.results[list] = Some(false),
             Action::Preserve => self.lists[list][at].preserved = true,
-            Action::Create {
-                count,
-                unit,
-                location,
-                player,
-            } => {
-                let owner = self.players(game, current, player)[0];
-                if game.present(owner) {
-                    let (x, y) = self.center(game, location);
-                    // Fewer when there is no room: the first one that cannot be placed ends it.
-                    for _ in 0..count {
-                        if !game.create(x, y, unit, owner) {
-                            break;
-                        }
-                    }
-                }
-            }
-            Action::Kill(units) => {
-                // Chosen first, then killed: a death does not change who was selected.
-                for unit in self.selection(game, current, units) {
-                    game.kill(unit.slot);
-                }
-            }
             Action::Comment => {}
             Action::Wait(n) => {
                 if self.wait_owner[list] == Some(at) {
@@ -462,12 +677,21 @@ impl Engine {
                 if self.wait_owner[list].is_some() {
                     return Flow::Stop;
                 }
+                let n = self.value(current, n).clamp(0, i64::from(i32::MAX)) as u32;
                 if n == 0 {
                     return Flow::Next;
                 }
                 self.wait[list] = n;
                 self.wait_owner[list] = Some(at);
                 return Flow::Stop;
+            }
+            Action::Text {
+                ref text,
+                yellow,
+                seconds,
+            } => {
+                let line = self.print(current, text);
+                game.text(current, &line, yellow, seconds);
             }
             Action::Switch { switch, what } => {
                 let i = usize::from(switch) - 1;
@@ -478,657 +702,278 @@ impl Engine {
                     SwitchDo::Random => self.next_random() & 1 == 1,
                 };
             }
+            Action::Var { var, modify, n } => {
+                let n = self.value(current, n);
+                let index = usize::from(var.var);
+                let signed = self.doc.vars[index].signed;
+                for entry in self.targets(game, current, var) {
+                    let old = self.vars[index][entry];
+                    self.vars[index][entry] = change(signed, old, modify, n);
+                }
+            }
+            Action::VarCopy { var, from } => {
+                let index = usize::from(var.var);
+                let signed = self.doc.vars[index].signed;
+                let value = match from {
+                    From::Var(other) => Some(self.read(current, other)),
+                    From::Random(lo, hi) => {
+                        // In 64 bits: the span of a u32 range does not fit in 32.
+                        let span = (hi - lo + 1) as u64;
+                        Some(lo + (u64::from(self.next_random()) % span) as i64)
+                    }
+                    From::Count(units) => Some(self.selection(game, current, units).len() as i64),
+                    // UV-04: an empty variable leaves the target as it was.
+                    From::Unit(unit, field) => {
+                        self.unit_of(game, current, unit).map(|u| match field {
+                            Field::Hp => i64::from(u.hp),
+                            Field::Mana => Self::mana(game, &u),
+                            Field::X => i64::from(u.x),
+                            Field::Y => i64::from(u.y),
+                            Field::Type => i64::from(u.kind),
+                            Field::Owner => i64::from(u.owner),
+                        })
+                    }
+                };
+                if let Some(value) = value {
+                    for entry in self.targets(game, current, var) {
+                        self.vars[index][entry] = store(signed, value);
+                    }
+                }
+            }
+            Action::Location { location, to } => {
+                let first = self.selection(game, current, to).first().copied();
+                if let (Some(unit), Some(l)) =
+                    (first, self.locations[usize::from(location)].as_mut())
+                {
+                    // The size stays; the centre becomes the unit's tile. Not kept on the map.
+                    let dx = i32::from(unit.x) - (l.left + l.right).div_euclid(2);
+                    let dy = i32::from(unit.y) - (l.top + l.bottom).div_euclid(2);
+                    l.left += dx;
+                    l.right += dx;
+                    l.top += dy;
+                    l.bottom += dy;
+                }
+            }
+            Action::Create {
+                count,
+                unit,
+                location,
+                player,
+                keep,
+            } => {
+                let owner = Self::one(current, player);
+                let count = self.value(current, count).clamp(0, 255);
+                let mut first = None;
+                if game.present(owner) {
+                    let (x, y) = self.center_tile(game, location);
+                    // Fewer when there is no room: the first one that cannot be placed ends it.
+                    for _ in 0..count {
+                        let Some(slot) = game.create(x, y, unit, owner) else {
+                            break;
+                        };
+                        if first.is_none() {
+                            first = game.unit(slot).map(|u| (u.slot, u.serial));
+                        }
+                    }
+                }
+                // `keep` gets the first one made, or is emptied when none was.
+                if let Some(keep) = keep {
+                    self.hold(current, keep, first);
+                }
+            }
+            Action::Kill(units) => {
+                // Chosen first, then killed: a death does not change who was selected.
+                for unit in self.selection(game, current, units) {
+                    game.kill(unit.slot);
+                }
+            }
+            Action::Remove(units) => {
+                for unit in self.selection(game, current, units) {
+                    game.remove(unit.slot);
+                }
+            }
+            Action::Move { units, location } => {
+                let (x, y) = self.center_tile(game, location);
+                for unit in self.selection(game, current, units) {
+                    // A building stays where it is.
+                    if !game.unit_kind(unit.kind).building {
+                        game.relocate(unit.slot, x, y);
+                    }
+                }
+            }
+            Action::Give { units, to } => {
+                let owner = Self::one(current, to);
+                if owner == NEUTRAL || game.present(owner) {
+                    for unit in self.selection(game, current, units) {
+                        if unit.owner != owner {
+                            game.give(unit.slot, owner);
+                        }
+                    }
+                }
+            }
+            Action::Order { units, order } => {
+                let found = self.selection(game, current, units);
+                let place = match order {
+                    Order::Move(l) | Order::Patrol(l) | Order::AttackAt(l) => {
+                        Some(self.center_tile(game, l))
+                    }
+                    _ => None,
+                };
+                // An empty target, or one inside something, gives no order.
+                let target = match order {
+                    Order::AttackUnit(t) | Order::Follow(t) => {
+                        match self.unit_of(game, current, t).filter(|u| !u.inside) {
+                            Some(target) => Some(target),
+                            None => return Flow::Next,
+                        }
+                    }
+                    _ => None,
+                };
+                for unit in found {
+                    match (place, target) {
+                        (Some((x, y)), _) => game.order(unit.slot, order.id(), x, y, None),
+                        // A unit is not sent after itself.
+                        (_, Some(t)) if t.slot != unit.slot => {
+                            game.order(unit.slot, order.id(), t.x, t.y, Some(t.slot));
+                        }
+                        (_, Some(_)) => {}
+                        (None, None) => game.order(unit.slot, order.id(), unit.x, unit.y, None),
+                    }
+                }
+            }
+            Action::Hp {
+                units,
+                modify,
+                n,
+                percent,
+            } => {
+                let n = i64::from(self.amount(current, n));
+                for unit in self.selection(game, current, units) {
+                    let max = i64::from(game.unit_kind(unit.kind).max_hp.max(1));
+                    // UNI-03: a percent is of the type's maximum, rounded down.
+                    let n = if percent {
+                        max * n.min(1_000_000) / 100
+                    } else {
+                        n
+                    };
+                    let hp = match modify {
+                        Mod::Add => i64::from(unit.hp) + n,
+                        Mod::Subtract => i64::from(unit.hp) - n,
+                        _ => n,
+                    };
+                    // Kept in 1..max: `act.kill` is what kills.
+                    game.set_hp(unit.slot, hp.clamp(1, max) as u16);
+                }
+            }
+            Action::Mana { units, modify, n } => {
+                let n = i64::from(self.amount(current, n));
+                for unit in self.selection(game, current, units) {
+                    // Units without mana are skipped.
+                    if !game.unit_kind(unit.kind).mana {
+                        continue;
+                    }
+                    let mana = match modify {
+                        Mod::Add => i64::from(unit.mana) + n,
+                        Mod::Subtract => i64::from(unit.mana) - n,
+                        _ => n,
+                    };
+                    // VAR-04: kept inside the value's one byte.
+                    game.set_mana(unit.slot, mana.clamp(0, 255) as u8);
+                }
+            }
             Action::Resources {
                 player,
                 modify,
                 n,
                 resource,
             } => {
-                let kinds: &[usize] = match resource {
-                    Resource::Gold => &[GOLD],
-                    Resource::Lumber => &[LUMBER],
-                    Resource::Oil => &[OIL],
-                    Resource::All => &[GOLD, LUMBER, OIL],
-                };
+                let n = self.amount(current, n);
                 for p in self.players(game, current, player) {
-                    for &k in kinds {
+                    for &k in stores(resource) {
                         // VAR-04: read unsigned, the result kept inside the value's size.
                         let value = game.resource(p, k);
                         let new = match modify {
-                            Mod::Set => n,
                             Mod::Add => value.saturating_add(n),
                             Mod::Subtract => value.saturating_sub(n),
+                            _ => n,
                         };
                         game.set_resource(p, k, new);
                     }
                 }
             }
+            Action::UvarSet { var, pick, units } => {
+                let chosen = self.pick(game, current, pick, units);
+                self.hold(current, var, chosen);
+            }
+            Action::UvarCopy { var, from } => {
+                // What it holds now: a reference to a unit that has died is copied as empty.
+                let unit = self
+                    .unit_of(game, current, from)
+                    .map(|u| (u.slot, u.serial));
+                self.hold(current, var, unit);
+            }
+            Action::UvarClear { var } => self.hold(current, var, None),
         }
         Flow::Next
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::doc::parse_document;
-
-    /// Two humans (players 0 and 1), a computer (2), and the rest empty.
-    struct Fake {
-        here: [bool; 8],
-        human: [bool; 8],
-        stores: [[u32; 3]; 8],
-        seed: u32,
-        /// Results in the order given: (player, victory).
-        results: Vec<(u8, bool)>,
-        units: Vec<Unit>,
-        /// How many more units there is room to create.
-        room: usize,
-        created: Vec<(u8, u8, u8, u8)>,
-    }
-
-    impl Fake {
-        fn new() -> Self {
-            let mut here = [false; 8];
-            here[..3].fill(true);
-            let mut human = [false; 8];
-            human[..2].fill(true);
-            Fake {
-                here,
-                human,
-                stores: [[1000, 500, 0]; 8],
-                seed: 7,
-                results: Vec::new(),
-                units: Vec::new(),
-                room: usize::MAX,
-                created: Vec::new(),
-            }
-        }
-    }
-
-    /// Unit types of the fake game: 2 a worker, 58 a 2x2 building, 74 a 4x4 building.
-    const FOOTMAN: u8 = 0;
-    const PEASANT: u8 = 2;
-    const FARM: u8 = 58;
-    const HALL: u8 = 74;
-
-    fn unit(slot: u16, kind: u8, owner: u8, x: u8, y: u8) -> Unit {
-        Unit {
-            slot,
-            kind,
-            owner,
-            x,
-            y,
-            layer: crate::doc::LAND,
-            finished: true,
-            inside: false,
-        }
-    }
-
-    impl Game for Fake {
-        fn units(&self, each: &mut dyn FnMut(&Unit)) {
-            let mut sorted = self.units.clone();
-            sorted.sort_by_key(|u| u.slot);
-            sorted.iter().for_each(each);
-        }
-        fn unit_kind(&self, kind: u8) -> UnitKind {
-            let side = match kind {
-                FARM => 2,
-                HALL => 4,
-                _ => 1,
-            };
-            UnitKind {
-                width: side,
-                height: side,
-                building: side > 1,
-                worker: kind == PEASANT,
-            }
-        }
-        fn kill(&mut self, slot: u16) {
-            self.units.retain(|u| u.slot != slot);
-        }
-        fn create(&mut self, x: u8, y: u8, kind: u8, owner: u8) -> bool {
-            if self.room == 0 {
-                return false;
-            }
-            self.room -= 1;
-            self.created.push((x, y, kind, owner));
-            let slot = 1000 - self.units.len() as u16;
-            self.units.push(unit(slot, kind, owner, x, y));
-            true
-        }
-        fn map_side(&self) -> u8 {
-            96
-        }
-        fn present(&self, p: u8) -> bool {
-            p < 4
-        }
-        fn in_game(&self, p: u8) -> bool {
-            self.here[usize::from(p)]
-        }
-        fn is_human(&self, p: u8) -> bool {
-            self.human[usize::from(p)]
-        }
-        fn resource(&self, p: u8, which: usize) -> u32 {
-            self.stores[usize::from(p)][which]
-        }
-        fn set_resource(&mut self, p: u8, which: usize, value: u32) {
-            self.stores[usize::from(p)][which] = value;
-        }
-        fn set_result(&mut self, p: u8, victory: bool) {
-            self.results.push((p, victory));
-            self.here[usize::from(p)] = false;
-        }
-        fn seed(&self) -> u32 {
-            self.seed
-        }
-    }
-
-    fn engine(extra: &str, triggers: &str) -> Engine {
-        let json = format!(
-            r#"{{"format":"war2-triggers","gameRules":"keep"{extra},"triggers":[{triggers}]}}"#
-        );
-        Engine::new(parse_document(json.as_bytes()).unwrap())
-    }
-
-    fn trigger(players: &str, conditions: &str, actions: &str) -> String {
-        format!(r#"{{"players":[{players}],"conditions":[{conditions}],"actions":[{actions}]}}"#)
-    }
-
-    const ALWAYS: &str = r#"{"type":"cond.always"}"#;
-
-    fn gold(player: &str, modify: &str, n: u32) -> String {
-        format!(
-            r#"{{"type":"act.resources","player":"{player}","mod":"{modify}","n":{n},"resource":"gold"}}"#
-        )
-    }
-
-    #[test]
-    fn a_trigger_runs_once_unless_it_is_preserved() {
-        let once = trigger(r#""P1""#, ALWAYS, &gold("Current", "add", 10));
-        let kept = trigger(
-            r#""P2""#,
-            ALWAYS,
-            &format!(r#"{},{{"type":"act.preserve"}}"#, gold("Current", "add", 1)),
-        );
-        let mut e = engine("", &format!("{once},{kept}"));
-        let mut g = Fake::new();
-        for _ in 0..5 {
-            e.on_step(&mut g, 1);
-        }
-        assert_eq!(g.stores[0][GOLD], 1010, "once");
-        assert_eq!(g.stores[1][GOLD], 1005, "every cycle");
-        assert_eq!((e.cycles, e.fired, e.elapsed()), (5, 6, 5));
-    }
-
-    #[test]
-    fn only_players_in_the_game_get_a_copy_and_a_leaver_stops() {
-        let t = trigger(
-            r#""All""#,
-            ALWAYS,
-            &format!(r#"{},{{"type":"act.preserve"}}"#, gold("Current", "add", 1)),
-        );
-        let mut e = engine("", &t);
-        let mut g = Fake::new();
-        e.on_step(&mut g, 1);
-        assert_eq!(e.copies(), [1, 1, 1, 0, 0, 0, 0, 0]);
-        g.here[1] = false;
-        e.on_step(&mut g, 1);
-        assert_eq!(e.copies(), [1, 0, 1, 0, 0, 0, 0, 0]);
-        // A player who comes back (it cannot happen in the game) stays out.
-        g.here[1] = true;
-        e.on_step(&mut g, 1);
-        assert_eq!(
-            [
-                g.stores[0][GOLD],
-                g.stores[1][GOLD],
-                g.stores[2][GOLD],
-                g.stores[3][GOLD]
-            ],
-            [1003, 1001, 1003, 1000]
-        );
-    }
-
-    #[test]
-    fn a_trigger_with_no_conditions_never_runs_and_all_conditions_must_hold() {
-        let none = trigger(r#""P1""#, "", &gold("Current", "set", 1));
-        let both = trigger(
-            r#""P1""#,
-            &format!(r#"{ALWAYS},{{"type":"cond.never"}}"#),
-            &gold("Current", "set", 2),
-        );
-        let mut e = engine("", &format!("{none},{both}"));
-        let mut g = Fake::new();
-        for _ in 0..3 {
-            e.on_step(&mut g, 1);
-        }
-        assert_eq!((g.stores[0][GOLD], e.fired), (1000, 0));
-    }
-
-    #[test]
-    fn cycles_come_every_cycle_ticks_and_elapsed_counts_ticks() {
-        let t = trigger(
-            r#""P1""#,
-            r#"{"type":"cond.elapsed","cmp":"atLeast","n":10}"#,
-            &format!(r#"{},{{"type":"act.preserve"}}"#, gold("Current", "add", 1)),
-        );
-        let mut e = engine(r#","cycleTicks":4"#, &t);
-        let mut g = Fake::new();
-        // Cycles run on steps 1, 5, 9, 13, 17: the condition first holds on step 13.
-        for step in 1..=17 {
-            e.on_step(&mut g, 1);
-            let want = match step {
-                1..=12 => 1000,
-                13..=16 => 1001,
-                _ => 1002,
-            };
-            assert_eq!(g.stores[0][GOLD], want, "step {step}");
-        }
-        assert_eq!(e.cycles, 5);
-    }
-
-    #[test]
-    fn a_wait_holds_the_trigger_and_brings_a_cycle_when_it_ends() {
-        let t = trigger(
-            r#""P1""#,
-            ALWAYS,
-            &format!(
-                r#"{},{{"type":"act.wait","n":5}},{}"#,
-                gold("Current", "set", 1),
-                gold("Current", "set", 2)
-            ),
-        );
-        // A long cycle: only the Wait reaching 0 can run the second half on time.
-        let mut e = engine(r#","cycleTicks":100"#, &t);
-        let mut g = Fake::new();
-        e.on_step(&mut g, 1);
-        assert_eq!(g.stores[0][GOLD], 1, "the part before the wait");
-        for _ in 0..4 {
-            e.on_step(&mut g, 1);
-            assert_eq!(g.stores[0][GOLD], 1);
-        }
-        e.on_step(&mut g, 1);
-        assert_eq!(g.stores[0][GOLD], 2, "five ticks later");
-        assert_eq!(e.cycles, 2);
-    }
-
-    #[test]
-    fn a_second_wait_of_the_same_player_stalls_until_the_first_ends() {
-        let first = trigger(
-            r#""P1""#,
-            ALWAYS,
-            &format!(
-                r#"{{"type":"act.wait","n":3}},{}"#,
-                gold("Current", "add", 1)
-            ),
-        );
-        let second = trigger(
-            r#""P1""#,
-            ALWAYS,
-            &format!(
-                r#"{{"type":"act.wait","n":3}},{}"#,
-                gold("Current", "add", 10)
-            ),
-        );
-        let mut e = engine("", &format!("{first},{second}"));
-        let mut g = Fake::new();
-        let mut seen = Vec::new();
-        for _ in 0..8 {
-            e.on_step(&mut g, 1);
-            seen.push(g.stores[0][GOLD]);
-        }
-        // Step 1: the first waits. Step 4: it ends; the second starts its own 3 ticks. Step 7: it ends.
-        assert_eq!(seen, [1000, 1000, 1000, 1001, 1001, 1001, 1011, 1011]);
-    }
-
-    #[test]
-    fn switches_join_triggers_and_random_follows_the_seed() {
-        let set = trigger(
-            r#""P1""#,
-            ALWAYS,
-            r#"{"type":"act.switch","switch":5,"do":"set"}"#,
-        );
-        let then = trigger(
-            r#""P2""#,
-            r#"{"type":"cond.switch","switch":5,"set":true}"#,
-            &gold("P3", "subtract", 5000),
-        );
-        let mut e = engine("", &format!("{set},{then}"));
-        let mut g = Fake::new();
-        e.on_step(&mut g, 1);
-        assert!(e.switch(5));
-        assert_eq!(
-            g.stores[2][GOLD], 0,
-            "player 2 saw the switch in the same cycle, and subtract stops at 0"
-        );
-
-        let random = trigger(
-            r#""P1""#,
-            ALWAYS,
-            r#"{"type":"act.switch","switch":1,"do":"random"},{"type":"act.preserve"}"#,
-        );
-        let run = |seed: u32| {
-            let mut e = engine("", &random);
-            let mut g = Fake::new();
-            g.seed = seed;
-            (0..32)
-                .map(|_| {
-                    e.on_step(&mut g, 1);
-                    e.switch(1)
-                })
-                .collect::<Vec<bool>>()
-        };
-        assert_eq!(run(7), run(7), "the same seed gives the same match");
-        assert_ne!(run(7), run(8));
-        assert!(
-            run(0).iter().any(|&b| b) && run(0).iter().any(|&b| !b),
-            "a zero seed still gives both values"
-        );
-    }
-
-    #[test]
-    fn resources_are_summed_and_changed_for_the_players_named() {
-        let rich = trigger(
-            r#""P1""#,
-            r#"{"type":"cond.accumulate","player":"Humans","cmp":"exactly","n":3000,"resource":"all"}"#,
-            r#"{"type":"act.resources","player":"Computers","mod":"add","n":4294967295,"resource":"all"},
-               {"type":"act.resources","player":"All","mod":"set","n":42,"resource":"oil"}"#,
-        );
-        let mut e = engine("", &rich);
-        let mut g = Fake::new();
-        e.on_step(&mut g, 1);
-        // Two humans with 1000 + 500 + 0 each make 3000.
-        assert_eq!(e.fired, 1);
-        assert_eq!(
-            g.stores[2],
-            [u32::MAX, u32::MAX, 42],
-            "add stops at the top of the value"
-        );
-        assert_eq!(g.stores[0], [1000, 500, 42]);
-        assert_eq!(
-            g.stores[3],
-            [1000, 500, 0],
-            "a player not in the game is not in All"
-        );
-    }
-    #[test]
-    fn a_victory_ends_the_match_for_everyone_and_the_rest_lose() {
-        // Player 2 wins at tick 3. Player 1's trigger, earlier in the same cycle, still runs.
-        let win = trigger(
-            r#""P2""#,
-            r#"{"type":"cond.elapsed","cmp":"atLeast","n":3}"#,
-            &format!(r#"{{"type":"act.victory"}},{}"#, gold("Current", "set", 5)),
-        );
-        let tick = trigger(
-            r#""All""#,
-            ALWAYS,
-            &format!(r#"{},{{"type":"act.preserve"}}"#, gold("Current", "add", 1)),
-        );
-        let mut e = engine("", &format!("{win},{tick}"));
-        assert!(!e.rules_off(), "the test documents keep the game's rules");
-        let mut g = Fake::new();
-        for _ in 0..6 {
-            e.on_step(&mut g, 1);
-        }
-        assert_eq!(
-            g.results,
-            [(0, false), (1, true), (2, false)],
-            "players in order, each once"
-        );
-        assert_eq!(e.copies(), [0; 8]);
-        // Actions after the victory in the same trigger ran, and so did the third player's trigger
-        // in that cycle; nothing ran after it.
-        assert_eq!(
-            [g.stores[0][GOLD], g.stores[1][GOLD], g.stores[2][GOLD]],
-            [1003, 6, 1003]
-        );
-    }
-
-    #[test]
-    fn a_defeat_takes_out_one_player_and_the_others_play_on() {
-        let lose = trigger(
-            r#""P1""#,
-            r#"{"type":"cond.accumulate","player":"Current","cmp":"atMost","n":100,"resource":"lumber"}"#,
-            r#"{"type":"act.defeat"}"#,
-        );
-        let tick = trigger(
-            r#""All""#,
-            ALWAYS,
-            &format!(r#"{},{{"type":"act.preserve"}}"#, gold("Current", "add", 1)),
-        );
-        let mut e = engine("", &format!("{lose},{tick}"));
-        let mut g = Fake::new();
-        e.on_step(&mut g, 1);
-        assert!(g.results.is_empty());
-        g.stores[0][LUMBER] = 100;
-        for _ in 0..3 {
-            e.on_step(&mut g, 1);
-        }
-        assert_eq!(g.results, [(0, false)]);
-        assert_eq!(e.copies(), [0, 1, 1, 0, 0, 0, 0, 0]);
-        assert_eq!([g.stores[0][GOLD], g.stores[1][GOLD]], [1002, 1004]);
-    }
-
-    #[test]
-    fn the_last_of_victory_and_defeat_in_a_cycle_counts_and_two_can_win() {
-        let both = trigger(
-            r#""P1""#,
-            ALWAYS,
-            r#"{"type":"act.victory"},{"type":"act.defeat"}"#,
-        );
-        let mut e = engine("", &both);
-        let mut g = Fake::new();
-        e.on_step(&mut g, 1);
-        assert_eq!(
-            g.results,
-            [(0, false)],
-            "a defeat alone makes nobody else lose"
-        );
-
-        let shared = trigger(r#""P1","P2""#, ALWAYS, r#"{"type":"act.victory"}"#);
-        let mut e = engine("", &shared);
-        let mut g = Fake::new();
-        e.on_step(&mut g, 1);
-        assert_eq!(g.results, [(0, true), (1, true), (2, false)]);
-    }
-
-    #[test]
-    fn the_document_says_whether_the_games_own_rules_stay() {
-        let json = br#"{"format":"war2-triggers","triggers":[{"players":["P1"],"conditions":[],"actions":[]}]}"#;
-        assert!(Engine::new(parse_document(json).unwrap()).rules_off());
-    }
-    const PLACES: &str = r#","gameRules":"keep","locations":[{"id":1,"name":"Gate","rect":[10,10,14,14],"layers":["land"]},{"id":2,"name":"Sky","rect":[0,0,96,96],"layers":["air"]}]"#;
-
-    fn with_places(triggers: &str) -> Engine {
-        let json = format!(r#"{{"format":"war2-triggers"{PLACES},"triggers":[{triggers}]}}"#);
-        Engine::new(parse_document(json.as_bytes()).unwrap())
-    }
-
-    fn command(player: &str, cmp: &str, n: u32, unit: &str, location: u8) -> String {
-        format!(
-            r#"{{"type":"cond.command","player":"{player}","cmp":"{cmp}","n":{n},"unit":{unit},"location":{location}}}"#
-        )
-    }
-
-    /// Runs one cycle of a trigger of player 1 with the condition; true when it held.
-    fn held(g: &mut Fake, condition: &str) -> bool {
-        let mut e = with_places(&trigger(r#""P1""#, condition, ""));
-        e.on_step(g, 1);
-        e.fired == 1
-    }
-
-    #[test]
-    fn command_counts_finished_units_by_owner_type_and_place() {
-        let mut g = Fake::new();
-        g.units = vec![
-            unit(5, FOOTMAN, 0, 10, 10),
-            unit(6, FOOTMAN, 0, 50, 50),
-            unit(7, PEASANT, 0, 13, 13),
-            unit(8, FARM, 0, 20, 20),
-            unit(9, FOOTMAN, 1, 11, 11),
-            unit(10, HALL, 15, 30, 30),
-        ];
-        assert!(held(
-            &mut g,
-            &command("Current", "exactly", 4, r#""any""#, 0)
-        ));
-        assert!(held(
-            &mut g,
-            &command("Current", "exactly", 3, r#""men""#, 0)
-        ));
-        assert!(held(
-            &mut g,
-            &command("Current", "exactly", 1, r#""buildings""#, 0)
-        ));
-        assert!(held(
-            &mut g,
-            &command("Current", "exactly", 1, r#""workers""#, 0)
-        ));
-        assert!(held(&mut g, &command("Current", "exactly", 2, "0", 0)));
-        assert!(
-            held(&mut g, &command("Current", "exactly", 2, r#""any""#, 1)),
-            "two of four are at the gate"
-        );
-        assert!(
-            held(&mut g, &command("All", "exactly", 3, r#""any""#, 1)),
-            "players in the game, summed"
-        );
-        assert!(held(&mut g, &command("P2", "atMost", 1, r#""any""#, 0)));
-        assert!(held(
-            &mut g,
-            &command("Neutral", "atLeast", 1, r#""buildings""#, 0)
-        ));
-        assert!(!held(
-            &mut g,
-            &command("Current", "atLeast", 5, r#""any""#, 0)
-        ));
-        // An unfinished building is not counted (UNI-02).
-        g.units[3].finished = false;
-        assert!(held(
-            &mut g,
-            &command("Current", "exactly", 0, r#""buildings""#, 0)
-        ));
-    }
-
-    #[test]
-    fn a_unit_is_in_a_location_by_its_footprint_and_layer() {
-        let mut g = Fake::new();
-        let gate = |g: &mut Fake, n: u32| held(g, &command("Current", "exactly", n, r#""any""#, 1));
-        // The rectangle is tiles 10 to 13: 14 is outside, and so is 9.
-        g.units = vec![
-            unit(1, FOOTMAN, 0, 14, 10),
-            unit(2, FOOTMAN, 0, 9, 13),
-            unit(3, FOOTMAN, 0, 13, 13),
-        ];
-        assert!(gate(&mut g, 1));
-        // A 4x4 building at 7,7 covers tiles 7 to 10 and touches the corner; at 6,6 it does not.
-        g.units = vec![unit(1, HALL, 0, 7, 7)];
-        assert!(gate(&mut g, 1));
-        g.units = vec![unit(1, HALL, 0, 6, 6)];
-        assert!(gate(&mut g, 0));
-        // A flier over the gate is not in a land location, and a unit inside something is in none.
-        g.units = vec![
-            unit(1, FOOTMAN, 0, 11, 11),
-            unit(2, FOOTMAN, 0, 11, 11),
-            unit(3, FOOTMAN, 0, 12, 12),
-        ];
-        g.units[0].layer = crate::doc::AIR;
-        g.units[1].inside = true;
-        assert!(gate(&mut g, 1));
-        assert!(
-            held(&mut g, &command("Current", "exactly", 1, r#""any""#, 2)),
-            "the flier is in the air location"
-        );
-        assert!(
-            held(&mut g, &command("Current", "exactly", 3, r#""any""#, 0)),
-            "anywhere counts all three"
-        );
-    }
-
-    #[test]
-    fn kill_takes_the_first_units_selected_in_array_order() {
-        let mut g = Fake::new();
-        g.units = vec![
-            unit(9, FOOTMAN, 0, 11, 11),
-            unit(3, FOOTMAN, 0, 12, 12),
-            unit(5, FOOTMAN, 0, 13, 13),
-            unit(6, FOOTMAN, 0, 60, 60),
-            unit(7, FOOTMAN, 1, 11, 11),
-            unit(8, FARM, 0, 12, 12),
-        ];
-        g.units[5].finished = false;
-        let kill = |units: &str| {
-            trigger(
-                r#""P1""#,
-                ALWAYS,
-                &format!(r#"{{"type":"act.kill","units":{units}}}"#),
-            )
-        };
-        let mut e = with_places(&kill(
-            r#"{"count":2,"unit":0,"player":"Current","location":1}"#,
-        ));
-        e.on_step(&mut g, 1);
-        let mut left: Vec<u16> = g.units.iter().map(|u| u.slot).collect();
-        left.sort();
-        assert_eq!(left, [6, 7, 8, 9], "slots 3 and 5 were first");
-        // An action takes unfinished units too; a unit inside something is left alone.
-        g.units[0].inside = true;
-        let mut e = with_places(&kill(r#"{"unit":"any","player":"All"}"#));
-        e.on_step(&mut g, 1);
-        let left: Vec<u16> = g.units.iter().map(|u| u.slot).collect();
-        assert_eq!(left, [9]);
-    }
-
-    #[test]
-    fn create_places_units_at_the_middle_and_stops_when_there_is_no_room() {
-        let create = |count: u8, location: u8, player: &str| {
-            trigger(
-                r#""P2""#,
-                ALWAYS,
-                &format!(
-                    r#"{{"type":"act.create","count":{count},"unit":2,"location":{location},"player":"{player}"}}"#
-                ),
-            )
-        };
-        let mut g = Fake::new();
-        with_places(&create(3, 1, "Current")).on_step(&mut g, 1);
-        assert_eq!(g.created, [(12, 12, PEASANT, 1); 3]);
-        let mut g = Fake::new();
-        with_places(&create(2, 0, "P4")).on_step(&mut g, 1);
-        assert_eq!(
-            g.created,
-            [(48, 48, PEASANT, 3); 2],
-            "anywhere is the middle of the map; a passive player can own"
-        );
-        let mut g = Fake::new();
-        g.room = 2;
-        with_places(&create(5, 1, "P1")).on_step(&mut g, 1);
-        assert_eq!(g.created.len(), 2);
-        let mut g = Fake::new();
-        with_places(&create(5, 1, "P8")).on_step(&mut g, 1);
-        assert!(
-            g.created.is_empty(),
-            "nothing for a player whose slot is empty"
-        );
-    }
-
-    #[test]
-    fn a_later_block_sees_what_an_earlier_action_did() {
-        // RUN-07: the kill empties the gate, so the second trigger of the same cycle sees it empty.
-        let clear = trigger(
-            r#""P1""#,
-            ALWAYS,
-            r#"{"type":"act.kill","units":{"unit":"any","player":"Current","location":1}}"#,
-        );
-        let then = trigger(
-            r#""P1""#,
-            &command("Current", "exactly", 0, r#""any""#, 1),
-            r#"{"type":"act.create","count":1,"unit":0,"location":1,"player":"Current"}"#,
-        );
-        let mut g = Fake::new();
-        g.units = vec![unit(1, FOOTMAN, 0, 11, 11), unit(2, FOOTMAN, 0, 12, 12)];
-        with_places(&format!("{clear},{then}")).on_step(&mut g, 1);
-        assert_eq!(g.created, [(12, 12, FOOTMAN, 0)]);
-        assert_eq!(g.units.len(), 1);
+fn stores(resource: Resource) -> &'static [usize] {
+    match resource {
+        Resource::Gold => &[GOLD],
+        Resource::Lumber => &[LUMBER],
+        Resource::Oil => &[OIL],
+        Resource::All => &[GOLD, LUMBER, OIL],
     }
 }
+
+/// A variable's 32 bits as the number it stands for.
+fn as_number(var: &Var, bits: u32) -> i64 {
+    if var.signed {
+        i64::from(bits as i32)
+    } else {
+        i64::from(bits)
+    }
+}
+
+/// A number brought into a variable's range and stored as its 32 bits.
+fn store(signed: bool, value: i64) -> u32 {
+    if signed {
+        value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 as u32
+    } else {
+        value.clamp(0, i64::from(u32::MAX)) as u32
+    }
+}
+
+/// VAR-02. `n` is first brought into the variable's range.
+fn change(signed: bool, old: u32, modify: Mod, n: i64) -> u32 {
+    let n = store(signed, n);
+    if signed {
+        let (a, b) = (old as i32, n as i32);
+        (match modify {
+            Mod::Set => b,
+            Mod::Add => a.wrapping_add(b),
+            Mod::Subtract => a.wrapping_sub(b),
+            Mod::Multiply => a.wrapping_mul(b),
+            // Both leave the value as it was when `n` is 0. Rust's `/` and `%` truncate toward
+            // zero and give the remainder the dividend's sign, as the spec asks.
+            Mod::Divide if b != 0 => a.wrapping_div(b),
+            Mod::Mod if b != 0 => a.wrapping_rem(b),
+            Mod::Divide | Mod::Mod => a,
+        }) as u32
+    } else {
+        match modify {
+            Mod::Set => n,
+            Mod::Add => old.wrapping_add(n),
+            // Stops at 0.
+            Mod::Subtract => old.saturating_sub(n),
+            Mod::Multiply => old.wrapping_mul(n),
+            Mod::Divide if n != 0 => old / n,
+            Mod::Mod if n != 0 => old % n,
+            Mod::Divide | Mod::Mod => old,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
