@@ -1,0 +1,22 @@
+[package]
+name = "w2r-triggers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "MIT"
+description = "Map triggers for Warcraft II: Remastered: a W2R Mod Loader plugin that runs the triggers stored in a map"
+repository = "https://github.com/hastinbe/w2r-triggers"
+
+[lib]
+name = "w2r_triggers"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The SDK branch with the draft map-section and step events (ABI 1.11.0).
+w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "87a138c" }
+w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "87a138c" }
+
+[lints.clippy]
+# Exports and callbacks are called by the host; the ABI header documents the contract.
+missing_safety_doc = "allow"
