@@ -18,14 +18,22 @@ What a document may use today:
 | | |
 |---|---|
 | Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.switch`, `cond.accumulate` |
-| Actions | `act.preserve`, `act.wait`, `act.comment`, `act.switch`, `act.resources` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.switch`, `act.resources` |
 | Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers` |
-| Top level | `cycleTicks`, `gameRules: "keep"`, `switches` |
+| Top level | `cycleTicks`, `gameRules`, `switches` |
 
 Everything else in the spec is refused when the map loads, with the code `unsupported` and a JSON
-pointer to the part, so a map never half-works. That includes the default `gameRules` (`"off"`: the
-game's own victory and defeat rules switched off), locations, variables, unit variables, briefings and
-every block about units.
+pointer to the part, so a map never half-works. That includes locations, variables, unit variables,
+briefings and every block about units.
+
+How a match ends:
+
+- A victory or defeat is written to the player's match result, and on that player's machine the game's
+  own routine shows the box and the score screen.
+- With `gameRules` `"off"` (the default) the game's own victory and defeat rules do not run: a player
+  with nothing left plays on until a trigger says otherwise.
+- A win on a trigger map does not mark a campaign mission as finished, which the game would otherwise
+  do.
 
 One tick is one game step for now (about 77 a second at the default speed); the spec's tick length
 is still open.
@@ -36,8 +44,8 @@ is still open.
 - `src/engine.rs`: the runtime. It reaches the game only through the `Game` trait, so it is tested
   without the game.
 - `src/plugin.rs`: the loader plugin (32-bit Windows, like the game). It gets the section through
-  `W2R_EVT_MAP_SECTION` and each game step through `W2R_EVT_SIM_STEP`, and finds game values by symbol
-  name; the repository holds no addresses.
+  `W2R_EVT_MAP_SECTION` and each game step through `W2R_EVT_SIM_STEP`, and finds game values and
+  routines by symbol name; the repository holds no addresses.
 
 ## Building
 

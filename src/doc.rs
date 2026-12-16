@@ -3,8 +3,8 @@
 //! This version reads a subset. A document that uses a part of the spec it does not run yet is
 //! refused with the code `unsupported` and a JSON pointer to that part, so a map never half-works.
 //! What it runs: the conditions `cond.always`, `cond.never`, `cond.elapsed`, `cond.switch` and
-//! `cond.accumulate`, and the actions `act.preserve`, `act.wait`, `act.comment`, `act.switch` and
-//! `act.resources`. Not yet: `gameRules` `"off"`, locations, variables, unit variables, briefings,
+//! `cond.accumulate`, and the actions `act.preserve`, `act.wait`, `act.comment`, `act.switch`,
+//! `act.resources`, `act.victory` and `act.defeat`. Not yet: locations, variables, unit variables, briefings,
 //! optional features, value references (`{"var": ...}`), the `Allies`/`Foes` groups and every
 //! other block.
 
@@ -104,6 +104,8 @@ pub enum Condition {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    Victory,
+    Defeat,
     Preserve,
     Wait(u32),
     Comment,
@@ -131,6 +133,9 @@ pub struct Trigger {
 pub struct Document {
     /// 1..=255 (RUN-08).
     pub cycle_ticks: u32,
+    /// `gameRules` `"off"` (the default): the game's own victory and defeat rules do not run
+    /// (RUN-09).
+    pub rules_off: bool,
     pub triggers: Vec<Trigger>,
 }
 
@@ -152,9 +157,7 @@ const LATER_CONDITIONS: [&str; 15] = [
     "cond.unit.same",
     "cond.allied",
 ];
-const LATER_ACTIONS: [&str; 32] = [
-    "act.victory",
-    "act.defeat",
+const LATER_ACTIONS: [&str; 30] = [
     "act.text",
     "act.briefing",
     "act.nextScenario",
@@ -242,17 +245,10 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
         None => 1,
         Some(v) => int(v, "/cycleTicks", 1, 255)?,
     };
-    // `off`, the default, turns the game's own victory and defeat rules off, which this version
-    // cannot do yet: only a document that keeps them is run.
-    match root.get("gameRules") {
-        None => return fault("unsupported", "/gameRules"),
-        Some(v) => match v.as_str() {
-            None => return fault("bad_type", "/gameRules"),
-            Some("keep") => {}
-            Some("off") => return fault("unsupported", "/gameRules"),
-            Some(_) => return fault("bad_value", "/gameRules"),
-        },
-    }
+    let rules_off = match root.get("gameRules") {
+        None => true,
+        Some(v) => choice(v, "/gameRules", &[("off", true), ("keep", false)])?,
+    };
     if root.get("briefing").is_some() {
         return fault("unsupported", "/briefing");
     }
@@ -284,6 +280,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     }
     Ok(Document {
         cycle_ticks,
+        rules_off,
         triggers,
     })
 }
@@ -527,6 +524,14 @@ fn condition(b: &Value, at: &str, kind: &str) -> Result<Condition, Fault> {
 fn action(b: &Value, at: &str, kind: &str) -> Result<Action, Fault> {
     let p = |key: &str| format!("{at}/{key}");
     Ok(match kind {
+        "act.victory" => {
+            args(b, at, &[])?;
+            Action::Victory
+        }
+        "act.defeat" => {
+            args(b, at, &[])?;
+            Action::Defeat
+        }
         "act.preserve" => {
             args(b, at, &[])?;
             Action::Preserve
@@ -670,23 +675,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!((d.cycle_ticks, d.triggers[0].owners), (255, 0x80));
+        assert!(!d.rules_off);
+    }
+
+    #[test]
+    fn the_games_own_rules_are_off_unless_the_document_keeps_them() {
+        let with = |rules: &str| {
+            format!(
+                r#"{{"format":"war2-triggers"{rules},"triggers":[{{"players":["P1"],"conditions":[],"actions":[{{"type":"act.victory"}},{{"type":"act.defeat"}}]}}]}}"#
+            )
+        };
+        let d = parse_document(with("").as_bytes()).unwrap();
+        assert!(d.rules_off);
+        assert_eq!(d.triggers[0].actions, [Action::Victory, Action::Defeat]);
+        assert!(
+            parse_document(with(r#","gameRules":"off""#).as_bytes())
+                .unwrap()
+                .rules_off
+        );
+        assert!(
+            !parse_document(with(r#","gameRules":"keep""#).as_bytes())
+                .unwrap()
+                .rules_off
+        );
+        assert_eq!(
+            refused(&with(r#","gameRules":"both""#)),
+            ("bad_value", "/gameRules".into())
+        );
+        assert_eq!(
+            refused(&with(r#","gameRules":1"#)),
+            ("bad_type", "/gameRules".into())
+        );
+        assert_eq!(
+            refused(&one("", r#"{"type":"act.victory","n":1}"#)),
+            ("unknown_field", "/triggers/0/actions/0/n".into())
+        );
     }
 
     #[test]
     fn what_this_version_does_not_run_is_refused_as_unsupported_with_its_place() {
-        // The default `gameRules` is `off`, which needs the game's own rules switched off.
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","triggers":[]}"#),
-            ("unsupported", "/gameRules".into())
-        );
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","gameRules":"off"}"#),
-            ("unsupported", "/gameRules".into())
-        );
-        assert_eq!(
-            refused(r#"{"format":"war2-triggers","gameRules":"both"}"#).0,
-            "bad_value"
-        );
         let with = |extra: &str| {
             format!(r#"{{"format":"war2-triggers","gameRules":"keep",{extra},"triggers":[]}}"#)
         };
@@ -710,7 +737,7 @@ mod tests {
         );
         assert_eq!(refused(&with(r#""vars":{}"#)), ("bad_type", "/vars".into()));
         assert_eq!(
-            refused(&one("", r#"{"type":"act.victory"}"#)),
+            refused(&one("", r#"{"type":"act.text","text":"hi"}"#)),
             ("unsupported", "/triggers/0/actions/0/type".into())
         );
         assert_eq!(

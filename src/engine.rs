@@ -18,6 +18,9 @@ pub trait Game {
     fn is_human(&self, player: u8) -> bool;
     fn resource(&self, player: u8, which: usize) -> u32;
     fn set_resource(&mut self, player: u8, which: usize, value: u32);
+    /// Ends the match for the player with a victory or a defeat (LDR-06). After it the player is
+    /// no longer [`Game::in_game`].
+    fn set_result(&mut self, player: u8, victory: bool);
     /// The game's synced random seed, read once at the start (DET-03).
     fn seed(&self) -> u32;
 }
@@ -44,6 +47,8 @@ pub struct Engine {
     switches: [bool; 256],
     rng: u32,
     finished: [bool; 8],
+    /// What this cycle's actions decided for each player: `Some(true)` is a victory.
+    results: [Option<bool>; 8],
     /// How many cycles have run, and how many times a trigger's actions started: for the log.
     pub cycles: u64,
     pub fired: u64,
@@ -67,9 +72,15 @@ impl Engine {
             switches: [false; 256],
             rng: 0,
             finished: [false; 8],
+            results: [None; 8],
             cycles: 0,
             fired: 0,
         }
+    }
+
+    /// RUN-09: the game's own victory and defeat rules are to be off for this match.
+    pub fn rules_off(&self) -> bool {
+        self.doc.rules_off
     }
 
     pub fn started(&self) -> bool {
@@ -135,10 +146,7 @@ impl Engine {
         for p in 0..8u8 {
             let i = usize::from(p);
             if !self.finished[i] && !game.in_game(p) {
-                self.finished[i] = true;
-                self.lists[i].clear();
-                self.wait[i] = 0;
-                self.wait_owner[i] = None;
+                self.finish(p);
             }
         }
         self.elapsed = self.elapsed.saturating_add(ticks);
@@ -156,6 +164,33 @@ impl Engine {
         }
     }
 
+    fn finish(&mut self, p: u8) {
+        let i = usize::from(p);
+        self.finished[i] = true;
+        self.lists[i].clear();
+        self.wait[i] = 0;
+        self.wait_owner[i] = None;
+    }
+
+    /// The end of a cycle (spec §2 `settle`): one victory makes every other player still in the
+    /// game lose, and each player with a result leaves.
+    fn settle(&mut self, game: &mut dyn Game) {
+        let mut results = core::mem::take(&mut self.results);
+        if results.contains(&Some(true)) {
+            for q in 0..8u8 {
+                if self.in_game(game, q) && results[usize::from(q)].is_none() {
+                    results[usize::from(q)] = Some(false);
+                }
+            }
+        }
+        for q in 0..8u8 {
+            if let Some(victory) = results[usize::from(q)] {
+                game.set_result(q, victory);
+                self.finish(q);
+            }
+        }
+    }
+
     fn run_cycle(&mut self, game: &mut dyn Game) {
         self.cycles += 1;
         for p in 0..8u8 {
@@ -166,6 +201,7 @@ impl Engine {
                 self.run_copy(game, p, at);
             }
         }
+        self.settle(game);
     }
 
     fn run_copy(&mut self, game: &mut dyn Game, current: u8, at: usize) {
@@ -248,6 +284,9 @@ impl Engine {
     fn exec(&mut self, game: &mut dyn Game, current: u8, at: usize, action: &Action) -> Flow {
         let list = usize::from(current);
         match *action {
+            // The last of the two in a cycle counts; the result is given when the cycle ends.
+            Action::Victory => self.results[list] = Some(true),
+            Action::Defeat => self.results[list] = Some(false),
             Action::Preserve => self.lists[list][at].preserved = true,
             Action::Comment => {}
             Action::Wait(n) => {
@@ -319,6 +358,8 @@ mod tests {
         human: [bool; 8],
         stores: [[u32; 3]; 8],
         seed: u32,
+        /// Results in the order given: (player, victory).
+        results: Vec<(u8, bool)>,
     }
 
     impl Fake {
@@ -332,6 +373,7 @@ mod tests {
                 human,
                 stores: [[1000, 500, 0]; 8],
                 seed: 7,
+                results: Vec::new(),
             }
         }
     }
@@ -348,6 +390,10 @@ mod tests {
         }
         fn set_resource(&mut self, p: u8, which: usize, value: u32) {
             self.stores[usize::from(p)][which] = value;
+        }
+        fn set_result(&mut self, p: u8, victory: bool) {
+            self.results.push((p, victory));
+            self.here[usize::from(p)] = false;
         }
         fn seed(&self) -> u32 {
             self.seed
@@ -580,5 +626,91 @@ mod tests {
             [1000, 500, 0],
             "a player not in the game is not in All"
         );
+    }
+    #[test]
+    fn a_victory_ends_the_match_for_everyone_and_the_rest_lose() {
+        // Player 2 wins at tick 3. Player 1's trigger, earlier in the same cycle, still runs.
+        let win = trigger(
+            r#""P2""#,
+            r#"{"type":"cond.elapsed","cmp":"atLeast","n":3}"#,
+            &format!(r#"{{"type":"act.victory"}},{}"#, gold("Current", "set", 5)),
+        );
+        let tick = trigger(
+            r#""All""#,
+            ALWAYS,
+            &format!(r#"{},{{"type":"act.preserve"}}"#, gold("Current", "add", 1)),
+        );
+        let mut e = engine("", &format!("{win},{tick}"));
+        assert!(!e.rules_off(), "the test documents keep the game's rules");
+        let mut g = Fake::new();
+        for _ in 0..6 {
+            e.on_step(&mut g, 1);
+        }
+        assert_eq!(
+            g.results,
+            [(0, false), (1, true), (2, false)],
+            "players in order, each once"
+        );
+        assert_eq!(e.copies(), [0; 8]);
+        // Actions after the victory in the same trigger ran, and so did the third player's trigger
+        // in that cycle; nothing ran after it.
+        assert_eq!(
+            [g.stores[0][GOLD], g.stores[1][GOLD], g.stores[2][GOLD]],
+            [1003, 6, 1003]
+        );
+    }
+
+    #[test]
+    fn a_defeat_takes_out_one_player_and_the_others_play_on() {
+        let lose = trigger(
+            r#""P1""#,
+            r#"{"type":"cond.accumulate","player":"Current","cmp":"atMost","n":100,"resource":"lumber"}"#,
+            r#"{"type":"act.defeat"}"#,
+        );
+        let tick = trigger(
+            r#""All""#,
+            ALWAYS,
+            &format!(r#"{},{{"type":"act.preserve"}}"#, gold("Current", "add", 1)),
+        );
+        let mut e = engine("", &format!("{lose},{tick}"));
+        let mut g = Fake::new();
+        e.on_step(&mut g, 1);
+        assert!(g.results.is_empty());
+        g.stores[0][LUMBER] = 100;
+        for _ in 0..3 {
+            e.on_step(&mut g, 1);
+        }
+        assert_eq!(g.results, [(0, false)]);
+        assert_eq!(e.copies(), [0, 1, 1, 0, 0, 0, 0, 0]);
+        assert_eq!([g.stores[0][GOLD], g.stores[1][GOLD]], [1002, 1004]);
+    }
+
+    #[test]
+    fn the_last_of_victory_and_defeat_in_a_cycle_counts_and_two_can_win() {
+        let both = trigger(
+            r#""P1""#,
+            ALWAYS,
+            r#"{"type":"act.victory"},{"type":"act.defeat"}"#,
+        );
+        let mut e = engine("", &both);
+        let mut g = Fake::new();
+        e.on_step(&mut g, 1);
+        assert_eq!(
+            g.results,
+            [(0, false)],
+            "a defeat alone makes nobody else lose"
+        );
+
+        let shared = trigger(r#""P1","P2""#, ALWAYS, r#"{"type":"act.victory"}"#);
+        let mut e = engine("", &shared);
+        let mut g = Fake::new();
+        e.on_step(&mut g, 1);
+        assert_eq!(g.results, [(0, true), (1, true), (2, false)]);
+    }
+
+    #[test]
+    fn the_document_says_whether_the_games_own_rules_stay() {
+        let json = br#"{"format":"war2-triggers","triggers":[{"players":["P1"],"conditions":[],"actions":[]}]}"#;
+        assert!(Engine::new(parse_document(json).unwrap()).rules_off());
     }
 }
