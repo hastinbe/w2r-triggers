@@ -2,11 +2,11 @@
 //!
 //! This version reads a subset. A document that uses a part of the spec it does not run yet is
 //! refused with the code `unsupported` and a JSON pointer to that part, so a map never half-works.
-//! What it runs: the conditions `cond.always`, `cond.never`, `cond.elapsed`, `cond.switch` and
-//! `cond.accumulate`, and the actions `act.preserve`, `act.wait`, `act.comment`, `act.switch`,
-//! `act.resources`, `act.victory` and `act.defeat`. Not yet: locations, variables, unit variables, briefings,
-//! optional features, value references (`{"var": ...}`), the `Allies`/`Foes` groups and every
-//! other block.
+//! What it runs: locations; the conditions `cond.always`, `cond.never`, `cond.elapsed`,
+//! `cond.switch`, `cond.accumulate` and `cond.command`; the actions `act.victory`, `act.defeat`,
+//! `act.preserve`, `act.wait`, `act.comment`, `act.switch`, `act.resources`, `act.create` and
+//! `act.kill`. Not yet: variables, unit variables, briefings, optional features, value references
+//! (`{"var": ...}`), `where` filters, the `Allies`/`Foes` groups and every other block.
 
 use w2r_formats::json::{self, Value};
 
@@ -55,6 +55,53 @@ pub enum Players {
     All,
     Humans,
     Computers,
+    /// The neutral player (15): only where units are selected or counted.
+    Neutral,
+}
+
+/// The neutral player's number in the game.
+pub const NEUTRAL: u8 = 15;
+/// Unit type ids are 0 to this.
+pub const UNIT_TYPE_MAX: u8 = 109;
+
+/// Layer bits of a location (LOC-02).
+pub const LAND: u8 = 1;
+pub const SEA: u8 = 2;
+pub const AIR: u8 = 4;
+
+/// A rectangle of tiles: `left` and `top` are inside, `right` and `bottom` are not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Location {
+    /// 1..=255.
+    pub id: u8,
+    pub left: u8,
+    pub top: u8,
+    pub right: u8,
+    pub bottom: u8,
+    /// `LAND`, `SEA`, `AIR` bits.
+    pub layers: u8,
+}
+
+/// Which unit types a block is about (`UnitFilter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitFilter {
+    Type(u8),
+    Any,
+    /// Every unit that is not a building.
+    Men,
+    Buildings,
+    Workers,
+}
+
+/// A unit selection (UNI-01), the form that names players, a filter and a location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Units {
+    /// 0: all of them; else the first so many.
+    pub count: u8,
+    pub unit: UnitFilter,
+    pub player: Players,
+    /// 0: anywhere.
+    pub location: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,10 +147,26 @@ pub enum Condition {
         n: u32,
         resource: Resource,
     },
+    /// Finished units of `unit` owned by `player` in `location` (0: anywhere), compared to `n`.
+    Command {
+        player: Players,
+        cmp: Cmp,
+        n: u32,
+        unit: UnitFilter,
+        location: u8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// `count` units of type `unit` for `player` at the centre of `location`.
+    Create {
+        count: u8,
+        unit: u8,
+        location: u8,
+        player: Players,
+    },
+    Kill(Units),
     Victory,
     Defeat,
     Preserve,
@@ -136,14 +199,15 @@ pub struct Document {
     /// `gameRules` `"off"` (the default): the game's own victory and defeat rules do not run
     /// (RUN-09).
     pub rules_off: bool,
+    /// In the document's order; ids are distinct.
+    pub locations: Vec<Location>,
     pub triggers: Vec<Trigger>,
 }
 
 /// Blocks the spec defines and this version does not run.
-const LATER_CONDITIONS: [&str; 15] = [
+const LATER_CONDITIONS: [&str; 14] = [
     "cond.var",
     "cond.timer",
-    "cond.command",
     "cond.commandMost",
     "cond.kills",
     "cond.opponents",
@@ -157,7 +221,7 @@ const LATER_CONDITIONS: [&str; 15] = [
     "cond.unit.same",
     "cond.allied",
 ];
-const LATER_ACTIONS: [&str; 30] = [
+const LATER_ACTIONS: [&str; 28] = [
     "act.text",
     "act.briefing",
     "act.nextScenario",
@@ -167,8 +231,6 @@ const LATER_ACTIONS: [&str; 30] = [
     "act.timer.pause",
     "act.timer.resume",
     "act.location",
-    "act.create",
-    "act.kill",
     "act.remove",
     "act.give",
     "act.move",
@@ -252,6 +314,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     if root.get("briefing").is_some() {
         return fault("unsupported", "/briefing");
     }
+    let mut locations = Vec::new();
     for key in ["requires", "locations", "switches", "vars", "unitVars"] {
         let Some(v) = root.get(key) else { continue };
         let at = format!("/{key}");
@@ -259,6 +322,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
             return fault("bad_type", &at);
         };
         match key {
+            "locations" => locations = location_list(items, &at)?,
             // Switch names are for editors; the ids are checked and the rest is not kept.
             "switches" => switch_names(items, &at)?,
             _ if items.is_empty() => {}
@@ -276,13 +340,84 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     }
     let mut triggers = Vec::with_capacity(list.len());
     for (i, t) in list.iter().enumerate() {
-        triggers.push(trigger(t, &format!("/triggers/{i}"))?);
+        triggers.push(trigger(t, &format!("/triggers/{i}"), &locations)?);
     }
     Ok(Document {
         cycle_ticks,
         rules_off,
+        locations,
         triggers,
     })
+}
+
+fn location_list(items: &[Value], at: &str) -> Result<Vec<Location>, Fault> {
+    let mut out: Vec<Location> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("{at}/{i}");
+        keys(
+            item,
+            &at,
+            &["id", "name", "rect", "layers"],
+            &["id", "name", "rect"],
+        )?;
+        let id = int(
+            item.get("id").expect("checked"),
+            &format!("{at}/id"),
+            1,
+            255,
+        )? as u8;
+        if out.iter().any(|l| l.id == id) {
+            return fault("bad_value", &format!("{at}/id"));
+        }
+        let name = text(item.get("name").expect("checked"), &format!("{at}/name"))?;
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return fault("bad_value", &format!("{at}/name"));
+        }
+        let rect_at = format!("{at}/rect");
+        let Some(rect) = item.get("rect").expect("checked").as_array() else {
+            return fault("bad_type", &rect_at);
+        };
+        if rect.len() != 4 {
+            return fault("bad_value", &rect_at);
+        }
+        let mut r = [0u8; 4];
+        for (k, v) in rect.iter().enumerate() {
+            r[k] = int(v, &format!("{rect_at}/{k}"), 0, 128)? as u8;
+        }
+        if r[0] >= r[2] || r[1] >= r[3] {
+            return fault("bad_value", &rect_at);
+        }
+        let layers = match item.get("layers") {
+            None => LAND | SEA | AIR,
+            Some(v) => {
+                let layers_at = format!("{at}/layers");
+                let Some(list) = v.as_array() else {
+                    return fault("bad_type", &layers_at);
+                };
+                let mut bits = 0;
+                for (k, layer) in list.iter().enumerate() {
+                    bits |= choice(
+                        layer,
+                        &format!("{layers_at}/{k}"),
+                        &[("land", LAND), ("sea", SEA), ("air", AIR)],
+                    )?;
+                }
+                if bits == 0 {
+                    return fault("bad_value", &layers_at);
+                }
+                bits
+            }
+        };
+        out.push(Location {
+            id,
+            left: r[0],
+            top: r[1],
+            right: r[2],
+            bottom: r[3],
+            layers,
+        });
+    }
+    Ok(out)
 }
 
 fn switch_names(items: &[Value], at: &str) -> Result<(), Fault> {
@@ -366,7 +501,8 @@ fn player_number(s: &str) -> Option<u8> {
     }
 }
 
-fn players(v: &Value, at: &str) -> Result<Players, Fault> {
+/// `neutral`: whether the block can be about the neutral player (it has units, but no stores).
+fn players(v: &Value, at: &str, neutral: bool) -> Result<Players, Fault> {
     let s = text(v, at)?;
     if let Some(p) = player_number(s) {
         return Ok(Players::P(p));
@@ -376,7 +512,8 @@ fn players(v: &Value, at: &str) -> Result<Players, Fault> {
         "All" => Ok(Players::All),
         "Humans" => Ok(Players::Humans),
         "Computers" => Ok(Players::Computers),
-        // In the spec, not run yet: they need the game's alliance table. Neutral has no stores.
+        "Neutral" if neutral => Ok(Players::Neutral),
+        // In the spec, not run yet: they need the game's alliance table.
         "Allies" | "Foes" => fault("unsupported", at),
         _ => fault("bad_value", at),
     }
@@ -396,7 +533,7 @@ const RESOURCE: [(&str, Resource); 4] = [
 const TICKS_MAX: u64 = (1 << 31) - 1;
 const INT_MAX: u64 = u32::MAX as u64;
 
-fn trigger(v: &Value, at: &str) -> Result<Trigger, Fault> {
+fn trigger(v: &Value, at: &str, locations: &[Location]) -> Result<Trigger, Fault> {
     keys(
         v,
         at,
@@ -432,8 +569,8 @@ fn trigger(v: &Value, at: &str) -> Result<Trigger, Fault> {
             _ => return fault("bad_value", &item_at),
         }
     }
-    let conditions = blocks(v, at, "conditions", 16, condition)?;
-    let actions = blocks(v, at, "actions", 64, action)?;
+    let conditions = blocks(v, at, "conditions", 16, locations, condition)?;
+    let actions = blocks(v, at, "actions", 64, locations, action)?;
     Ok(Trigger {
         owners,
         conditions,
@@ -446,7 +583,8 @@ fn blocks<T>(
     at: &str,
     key: &str,
     max: usize,
-    read: fn(&Value, &str, &str) -> Result<T, Fault>,
+    locations: &[Location],
+    read: fn(&Value, &str, &str, &[Location]) -> Result<T, Fault>,
 ) -> Result<Vec<T>, Fault> {
     let list_at = format!("{at}/{key}");
     let Some(list) = v.get(key).expect("checked").as_array() else {
@@ -465,7 +603,7 @@ fn blocks<T>(
             return fault("missing_field", &format!("{block_at}/type"));
         };
         let kind = text(kind, &format!("{block_at}/type"))?;
-        out.push(read(block, &block_at, kind)?);
+        out.push(read(block, &block_at, kind, locations)?);
     }
     Ok(out)
 }
@@ -482,7 +620,78 @@ fn args(block: &Value, at: &str, names: &[&str]) -> Result<(), Fault> {
     keys(block, at, &allowed, names)
 }
 
-fn condition(b: &Value, at: &str, kind: &str) -> Result<Condition, Fault> {
+/// A block's keys: `type`, the `required` arguments and any of the `optional` ones.
+fn args_with(block: &Value, at: &str, required: &[&str], optional: &[&str]) -> Result<(), Fault> {
+    let mut allowed = vec!["type"];
+    allowed.extend_from_slice(required);
+    allowed.extend_from_slice(optional);
+    keys(block, at, &allowed, required)
+}
+
+/// A `Location`: 0 (anywhere) or a declared id.
+fn location(v: &Value, at: &str, locations: &[Location]) -> Result<u8, Fault> {
+    let id = int(v, at, 0, 255)? as u8;
+    if id != 0 && !locations.iter().any(|l| l.id == id) {
+        return fault("unknown_name", at);
+    }
+    Ok(id)
+}
+
+fn unit_type(v: &Value, at: &str) -> Result<u8, Fault> {
+    Ok(int(v, at, 0, u64::from(UNIT_TYPE_MAX))? as u8)
+}
+
+fn unit_filter(v: &Value, at: &str) -> Result<UnitFilter, Fault> {
+    if v.as_str().is_some() {
+        return choice(
+            v,
+            at,
+            &[
+                ("any", UnitFilter::Any),
+                ("men", UnitFilter::Men),
+                ("buildings", UnitFilter::Buildings),
+                ("workers", UnitFilter::Workers),
+            ],
+        );
+    }
+    Ok(UnitFilter::Type(unit_type(v, at)?))
+}
+
+/// A unit selection (UNI-01). The variable form and `where` filters are not read yet.
+fn units(v: &Value, at: &str, locations: &[Location]) -> Result<Units, Fault> {
+    if v.as_object().is_none() {
+        return fault("bad_type", at);
+    }
+    for later in ["var", "where"] {
+        if v.get(later).is_some() {
+            return fault("unsupported", &format!("{at}/{later}"));
+        }
+    }
+    keys(
+        v,
+        at,
+        &["count", "unit", "player", "location"],
+        &["unit", "player"],
+    )?;
+    Ok(Units {
+        count: match v.get("count") {
+            None => 0,
+            Some(n) => int(n, &format!("{at}/count"), 0, 255)? as u8,
+        },
+        unit: unit_filter(v.get("unit").expect("checked"), &format!("{at}/unit"))?,
+        player: players(
+            v.get("player").expect("checked"),
+            &format!("{at}/player"),
+            true,
+        )?,
+        location: match v.get("location") {
+            None => 0,
+            Some(l) => location(l, &format!("{at}/location"), locations)?,
+        },
+    })
+}
+
+fn condition(b: &Value, at: &str, kind: &str, locations: &[Location]) -> Result<Condition, Fault> {
     let p = |key: &str| format!("{at}/{key}");
     Ok(match kind {
         "cond.always" => {
@@ -510,10 +719,23 @@ fn condition(b: &Value, at: &str, kind: &str) -> Result<Condition, Fault> {
         "cond.accumulate" => {
             args(b, at, &["player", "cmp", "n", "resource"])?;
             Condition::Accumulate {
-                player: players(arg(b, "player"), &p("player"))?,
+                player: players(arg(b, "player"), &p("player"), false)?,
                 cmp: choice(arg(b, "cmp"), &p("cmp"), &CMP)?,
                 n: int(arg(b, "n"), &p("n"), 0, INT_MAX)?,
                 resource: choice(arg(b, "resource"), &p("resource"), &RESOURCE)?,
+            }
+        }
+        "cond.command" => {
+            args_with(b, at, &["player", "cmp", "n", "unit"], &["location"])?;
+            Condition::Command {
+                player: players(arg(b, "player"), &p("player"), true)?,
+                cmp: choice(arg(b, "cmp"), &p("cmp"), &CMP)?,
+                n: int(arg(b, "n"), &p("n"), 0, INT_MAX)?,
+                unit: unit_filter(arg(b, "unit"), &p("unit"))?,
+                location: match b.get("location") {
+                    None => 0,
+                    Some(l) => location(l, &p("location"), locations)?,
+                },
             }
         }
         k if LATER_CONDITIONS.contains(&k) => return fault("unsupported", &p("type")),
@@ -521,7 +743,7 @@ fn condition(b: &Value, at: &str, kind: &str) -> Result<Condition, Fault> {
     })
 }
 
-fn action(b: &Value, at: &str, kind: &str) -> Result<Action, Fault> {
+fn action(b: &Value, at: &str, kind: &str, locations: &[Location]) -> Result<Action, Fault> {
     let p = |key: &str| format!("{at}/{key}");
     Ok(match kind {
         "act.victory" => {
@@ -567,11 +789,32 @@ fn action(b: &Value, at: &str, kind: &str) -> Result<Action, Fault> {
                 ("subtract", Mod::Subtract),
             ];
             Action::Resources {
-                player: players(arg(b, "player"), &p("player"))?,
+                player: players(arg(b, "player"), &p("player"), false)?,
                 modify: choice(arg(b, "mod"), &p("mod"), &MOD)?,
                 n: int(arg(b, "n"), &p("n"), 0, INT_MAX)?,
                 resource: choice(arg(b, "resource"), &p("resource"), &RESOURCE)?,
             }
+        }
+        "act.create" => {
+            if b.get("keep").is_some() {
+                return fault("unsupported", &p("keep"));
+            }
+            args(b, at, &["count", "unit", "location", "player"])?;
+            let player = players(arg(b, "player"), &p("player"), false)?;
+            // A `Player`, not a group.
+            if !matches!(player, Players::P(_) | Players::Current) {
+                return fault("bad_value", &p("player"));
+            }
+            Action::Create {
+                count: int(arg(b, "count"), &p("count"), 1, 255)? as u8,
+                unit: unit_type(arg(b, "unit"), &p("unit"))?,
+                location: location(arg(b, "location"), &p("location"), locations)?,
+                player,
+            }
+        }
+        "act.kill" => {
+            args(b, at, &["units"])?;
+            Action::Kill(units(arg(b, "units"), &p("units"), locations)?)
         }
         k if LATER_ACTIONS.contains(&k) => return fault("unsupported", &p("type")),
         _ => return fault("unknown_block", &p("type")),
@@ -726,12 +969,6 @@ mod tests {
             ("unsupported", "/vars/0".into())
         );
         assert_eq!(
-            refused(&with(
-                r#""locations":[{"id":1,"name":"a","rect":[0,0,1,1]}]"#
-            )),
-            ("unsupported", "/locations/0".into())
-        );
-        assert_eq!(
             refused(&with(r#""requires":["timer"]"#)),
             ("unsupported", "/requires/0".into())
         );
@@ -742,7 +979,7 @@ mod tests {
         );
         assert_eq!(
             refused(&one(
-                r#"{"type":"cond.command","player":"P1","cmp":"atLeast","n":1,"unit":"men"}"#,
+                r#"{"type":"cond.kills","player":"P1","cmp":"atLeast","n":1,"of":"units"}"#,
                 ""
             ))
             .0,
@@ -912,5 +1149,215 @@ mod tests {
         );
         assert_eq!(parse_section(b"W2TR").unwrap_err().code, "bad_section");
         assert_eq!(parse_section(&[b'x'; 40]).unwrap_err().code, "bad_section");
+    }
+    fn with_locations(conditions: &str, actions: &str) -> String {
+        format!(
+            r#"{{"format":"war2-triggers","locations":[{{"id":1,"name":"Gate","rect":[10,20,14,24],"layers":["land"]}},{{"id":200,"name":"Sky","rect":[0,0,128,128],"layers":["air","sea"]}}],"triggers":[{{"players":["P1"],"conditions":[{conditions}],"actions":[{actions}]}}]}}"#
+        )
+    }
+
+    #[test]
+    fn locations_and_the_unit_blocks_are_read() {
+        let json = with_locations(
+            r#"{"type":"cond.command","player":"Neutral","cmp":"atLeast","n":2,"unit":"buildings","location":1},
+               {"type":"cond.command","player":"Current","cmp":"exactly","n":0,"unit":7}"#,
+            r#"{"type":"act.create","count":3,"unit":0,"location":200,"player":"P2"},
+               {"type":"act.kill","units":{"unit":"men","player":"All"}},
+               {"type":"act.kill","units":{"count":2,"unit":"workers","player":"Neutral","location":1}}"#,
+        );
+        let d = parse_document(json.as_bytes()).unwrap();
+        assert_eq!(
+            d.locations[0],
+            Location {
+                id: 1,
+                left: 10,
+                top: 20,
+                right: 14,
+                bottom: 24,
+                layers: LAND
+            }
+        );
+        assert_eq!(d.locations[1].layers, AIR | SEA);
+        let t = &d.triggers[0];
+        assert_eq!(
+            t.conditions[0],
+            Condition::Command {
+                player: Players::Neutral,
+                cmp: Cmp::AtLeast,
+                n: 2,
+                unit: UnitFilter::Buildings,
+                location: 1
+            }
+        );
+        assert_eq!(
+            t.conditions[1],
+            Condition::Command {
+                player: Players::Current,
+                cmp: Cmp::Exactly,
+                n: 0,
+                unit: UnitFilter::Type(7),
+                location: 0
+            }
+        );
+        assert_eq!(
+            t.actions[0],
+            Action::Create {
+                count: 3,
+                unit: 0,
+                location: 200,
+                player: Players::P(1)
+            }
+        );
+        assert_eq!(
+            t.actions[1],
+            Action::Kill(Units {
+                count: 0,
+                unit: UnitFilter::Men,
+                player: Players::All,
+                location: 0
+            })
+        );
+        assert_eq!(
+            t.actions[2],
+            Action::Kill(Units {
+                count: 2,
+                unit: UnitFilter::Workers,
+                player: Players::Neutral,
+                location: 1
+            })
+        );
+    }
+
+    #[test]
+    fn locations_are_checked() {
+        let with = |location: &str| {
+            refused(&format!(
+                r#"{{"format":"war2-triggers","locations":[{{"id":1,"name":"a","rect":[0,0,1,1]}},{location}],"triggers":[]}}"#
+            ))
+        };
+        assert_eq!(
+            with(r#"{"id":1,"name":"b","rect":[0,0,1,1]}"#),
+            ("bad_value", "/locations/1/id".into())
+        );
+        assert_eq!(
+            with(r#"{"id":0,"name":"b","rect":[0,0,1,1]}"#),
+            ("bad_value", "/locations/1/id".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"name":"","rect":[0,0,1,1]}"#),
+            ("bad_value", "/locations/1/name".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"rect":[0,0,1,1]}"#),
+            ("missing_field", "/locations/1/name".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"name":"b","rect":[0,0,1]}"#),
+            ("bad_value", "/locations/1/rect".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"name":"b","rect":[5,0,5,1]}"#),
+            ("bad_value", "/locations/1/rect".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"name":"b","rect":[0,0,129,1]}"#),
+            ("bad_value", "/locations/1/rect/2".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"name":"b","rect":[0,0,1,1],"layers":[]}"#),
+            ("bad_value", "/locations/1/layers".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"name":"b","rect":[0,0,1,1],"layers":["lava"]}"#),
+            ("bad_value", "/locations/1/layers/0".into())
+        );
+        assert_eq!(
+            with(r#"{"id":2,"name":"b","rect":[0,0,1,1],"z":1}"#),
+            ("unknown_field", "/locations/1/z".into())
+        );
+    }
+
+    #[test]
+    fn unit_blocks_are_checked() {
+        let a = "/triggers/0/actions/0";
+        let c = "/triggers/0/conditions/0";
+        let cond = |rest: &str| {
+            refused(&with_locations(
+                &format!(r#"{{"type":"cond.command",{rest}}}"#),
+                "",
+            ))
+        };
+        let act = |block: &str| refused(&with_locations("", block));
+        assert_eq!(
+            cond(r#""player":"P1","cmp":"atLeast","n":1,"unit":"men","location":2"#),
+            ("unknown_name", format!("{c}/location"))
+        );
+        assert_eq!(
+            cond(r#""player":"P1","cmp":"atLeast","n":1,"unit":110"#),
+            ("bad_value", format!("{c}/unit"))
+        );
+        assert_eq!(
+            cond(r#""player":"P1","cmp":"atLeast","n":1,"unit":"heroes""#),
+            ("bad_value", format!("{c}/unit"))
+        );
+        assert_eq!(
+            cond(r#""player":"P1","cmp":"atLeast","n":1"#),
+            ("missing_field", format!("{c}/unit"))
+        );
+        assert_eq!(
+            cond(r#""player":"Foes","cmp":"atLeast","n":1,"unit":"any""#),
+            ("unsupported", format!("{c}/player"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.create","count":0,"unit":0,"location":1,"player":"P1"}"#),
+            ("bad_value", format!("{a}/count"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.create","count":1,"unit":"men","location":1,"player":"P1"}"#),
+            ("bad_type", format!("{a}/unit"))
+        );
+        for group in ["All", "Neutral", "Humans"] {
+            assert_eq!(
+                act(&format!(
+                    r#"{{"type":"act.create","count":1,"unit":0,"location":1,"player":"{group}"}}"#
+                )),
+                ("bad_value", format!("{a}/player")),
+                "{group}"
+            );
+        }
+        assert_eq!(
+            act(
+                r#"{"type":"act.create","count":1,"unit":0,"location":1,"player":"P1","keep":"Hero"}"#
+            ),
+            ("unsupported", format!("{a}/keep"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.create","count":1,"unit":0,"player":"P1"}"#),
+            ("missing_field", format!("{a}/location"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.kill","units":{"var":"Hero"}}"#),
+            ("unsupported", format!("{a}/units/var"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.kill","units":{"unit":"any","player":"P1","where":[]}}"#),
+            ("unsupported", format!("{a}/units/where"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.kill","units":{"unit":"any"}}"#),
+            ("missing_field", format!("{a}/units/player"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.kill","units":{"unit":"any","player":"P1","count":256}}"#),
+            ("bad_value", format!("{a}/units/count"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.kill","units":7}"#),
+            ("bad_type", format!("{a}/units"))
+        );
+        assert_eq!(
+            act(r#"{"type":"act.remove","units":{"unit":"any","player":"P1"}}"#),
+            ("unsupported", format!("{a}/type"))
+        );
     }
 }

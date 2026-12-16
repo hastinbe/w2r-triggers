@@ -17,14 +17,28 @@ What a document may use today:
 
 | | |
 |---|---|
-| Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.switch`, `cond.accumulate` |
-| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.switch`, `act.resources` |
-| Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers` |
-| Top level | `cycleTicks`, `gameRules`, `switches` |
+| Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.switch`, `cond.accumulate`, `cond.command` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.switch`, `act.resources`, `act.create`, `act.kill` |
+| Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`; `Neutral` where units are counted or selected |
+| Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location and count |
+| Top level | `cycleTicks`, `gameRules`, `locations`, `switches` |
 
 Everything else in the spec is refused when the map loads, with the code `unsupported` and a JSON
-pointer to the part, so a map never half-works. That includes locations, variables, unit variables,
-briefings and every block about units.
+pointer to the part, so a map never half-works. That includes variables, unit variables, briefings,
+`where` filters, `keep` on `act.create`, and the other unit blocks (remove, give, move, order, cast
+and the rest).
+
+Units, as this version does them:
+
+- `cond.command` counts finished units only. At a location a unit counts when any tile of its
+  footprint is inside and its layer is one of the location's; a unit inside a transport or a
+  building is in no location. With no location (anywhere) such a unit counts too.
+- `act.kill` takes the first `count` selected units in unit-array order, finished or not. It leaves
+  out a unit that is inside a transport or a building.
+- `act.create` places men with the game's own routine for a trained unit: the free tile nearest the
+  location's centre, within 12 tiles. A building is made finished on the nearest place where its
+  whole footprint fits. Fewer are made when there is no room. A building that stands on a resource
+  (an oil platform) is not made yet.
 
 How a match ends:
 

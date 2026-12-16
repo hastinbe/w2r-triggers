@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use w2r_abi::*;
 
 use crate::doc;
-use crate::engine::{Engine, Game};
+use crate::engine::{Engine, Game, Unit, UnitKind};
 
 static HOST: AtomicPtr<W2rHost> = AtomicPtr::new(core::ptr::null_mut());
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -48,6 +48,36 @@ const RESULT_DEFEAT: u8 = 2;
 const RESULT_VICTORY: u8 = 3;
 
 type VoidFn = unsafe extern "C" fn();
+type KillFn = unsafe extern "C" fn(*mut c_void);
+type CreateFn = unsafe extern "C" fn(u32, u32, u32, u32) -> *mut c_void;
+type PlaceFn = unsafe extern "C" fn(u32, u32, u32, u32, *const c_void) -> *mut c_void;
+
+/// The game's unit record: its size and the fields read here.
+const UNIT_SIZE: usize = 0x98;
+const UNIT_TILE_X: usize = 0x18;
+const UNIT_TILE_Y: usize = 0x1a;
+const UNIT_STATE: usize = 0x1e;
+const UNIT_KIND: usize = 0x27;
+const UNIT_MOVE_CLASS: usize = 0x2a;
+const UNIT_OWNER: usize = 0x2c;
+/// State bits: any of the low three means free, dying or dead.
+const STATE_GONE: u16 = 7;
+const STATE_INSIDE: u16 = 8;
+const STATE_FINISHED: u16 = 0x80;
+/// Movement classes other than land.
+const CLASS_AIR: u8 = 1;
+const CLASS_WATER: u8 = 2;
+const CLASS_SHORE: u8 = 3;
+/// The game's unit array never holds more than this.
+const MAX_UNITS: usize = 1600;
+/// The game's unit type tables have this many entries.
+const UNIT_KINDS: u8 = 110;
+/// `UnitTypeFlags` bits.
+const KIND_BUILDING: u32 = 0x20;
+const KIND_WORKER: u32 = 0x100;
+const KIND_ON_RESOURCE: u32 = 0x800;
+/// How far from the tile asked for a place is searched, as the game does for a trained unit.
+const PLACE_RADIUS: i32 = 12;
 type RecordFn = unsafe extern "thiscall" fn(*mut c_void, u32);
 
 fn s(text: &str) -> W2rStr {
@@ -85,6 +115,20 @@ struct Addresses {
     /// The game's routines that end the local player's match.
     mission_won: usize,
     mission_lost: usize,
+    /// The pointer to the unit array, and the u32 count of its records.
+    units: usize,
+    unit_count: usize,
+    /// For each unit type: a u32 of flags, and its footprint as two i16 (width, height).
+    kind_flags: usize,
+    footprint: usize,
+    /// u8: the map's width and height in tiles.
+    map_side: usize,
+    /// The game's routines that kill a unit and that create one on the nearest free tile.
+    kill: usize,
+    place: usize,
+    /// The game's plain unit creation, and the u16 that is 1 while a scenario is being set up.
+    create: usize,
+    setup: usize,
 }
 
 fn lookup(host: &W2rHost, name: &str) -> Result<(W2rHandle, usize), String> {
@@ -112,6 +156,15 @@ impl Addresses {
             victory_fn: get("VictoryFn")?,
             mission_won: get("MissionWon")?,
             mission_lost: get("MissionLost")?,
+            units: get("UnitArrayPtr")?,
+            unit_count: get("UnitCount")?,
+            kind_flags: get("UnitTypeFlags")?,
+            footprint: get("UnitTypeFootprint")?,
+            map_side: get("MapSide")?,
+            kill: get("KillUnit")?,
+            place: get("PlaceTrainedUnit")?,
+            create: get("UnitCreate")?,
+            setup: get("ScenarioSetup")?,
         })
     }
 
@@ -161,7 +214,190 @@ struct Live {
     results: Vec<(u8, bool)>,
 }
 
+impl Live {
+    /// The unit array's address and how many records it holds; 0 records when there is none.
+    fn unit_array(&self) -> (usize, usize) {
+        // SAFETY: two variables of the game.
+        unsafe {
+            let base = core::ptr::read_unaligned(self.a.units as *const usize);
+            let count = core::ptr::read_unaligned(self.a.unit_count as *const u32) as usize;
+            if base == 0 {
+                (0, 0)
+            } else {
+                (base, count.min(MAX_UNITS))
+            }
+        }
+    }
+
+    fn kind_flags(&self, kind: u8) -> u32 {
+        if kind >= UNIT_KINDS {
+            return 0;
+        }
+        // SAFETY: the game's table of a u32 for each unit type.
+        unsafe {
+            core::ptr::read_unaligned((self.a.kind_flags + usize::from(kind) * 4) as *const u32)
+        }
+    }
+}
+
+impl Live {
+    /// A finished building on the nearest place to the tile where its whole footprint fits.
+    ///
+    /// The game's placing routine tests one tile, so it cannot place a building. Here the game's
+    /// own `UnitCreate` is tried on each tile outward from the one given, in a fixed order, until
+    /// it accepts one: it refuses a place where the footprint does not fit. `UnitCreate` makes a
+    /// building complete only while the game's scenario-setup flag is set, as it is when a map's
+    /// own units are placed, so the flag is set for the call and put back.
+    fn create_building(&mut self, x: u8, y: u8, kind: u8, owner: u8) -> bool {
+        let side = i32::from(self.map_side());
+        let create: CreateFn = unsafe { core::mem::transmute(self.a.create) };
+        // SAFETY: a u16 of the game, read and written on the main thread inside the step.
+        let before = unsafe { core::ptr::read_unaligned(self.a.setup as *const u16) };
+        unsafe { core::ptr::write_unaligned(self.a.setup as *mut u16, 1) };
+        let mut made = false;
+        'search: for radius in 0..=PLACE_RADIUS {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs().max(dy.abs()) != radius {
+                        continue;
+                    }
+                    let (tx, ty) = (i32::from(x) + dx, i32::from(y) + dy);
+                    if tx < 0 || ty < 0 || tx >= side || ty >= side {
+                        continue;
+                    }
+                    // SAFETY: the game's unit creation, with the tile's pixel position; it
+                    // returns null, and keeps nothing, when the unit cannot stand there.
+                    let unit = unsafe {
+                        create(
+                            tx as u32 * 32,
+                            ty as u32 * 32,
+                            u32::from(kind),
+                            u32::from(owner),
+                        )
+                    };
+                    if !unit.is_null() {
+                        made = true;
+                        break 'search;
+                    }
+                }
+            }
+        }
+        unsafe { core::ptr::write_unaligned(self.a.setup as *mut u16, before) };
+        made
+    }
+}
+
 impl Game for Live {
+    fn units(&self, each: &mut dyn FnMut(&Unit)) {
+        let (base, count) = self.unit_array();
+        for slot in 0..count {
+            let record = base + slot * UNIT_SIZE;
+            // SAFETY: a record inside the game's unit array.
+            let (state, kind, class, owner, x, y) = unsafe {
+                (
+                    core::ptr::read_unaligned((record + UNIT_STATE) as *const u16),
+                    core::ptr::read_volatile((record + UNIT_KIND) as *const u8),
+                    core::ptr::read_volatile((record + UNIT_MOVE_CLASS) as *const u8),
+                    core::ptr::read_volatile((record + UNIT_OWNER) as *const u8),
+                    core::ptr::read_unaligned((record + UNIT_TILE_X) as *const i16),
+                    core::ptr::read_unaligned((record + UNIT_TILE_Y) as *const i16),
+                )
+            };
+            if state & STATE_GONE != 0 {
+                continue;
+            }
+            let layer = if self.kind_flags(kind) & KIND_BUILDING != 0 {
+                doc::LAND
+            } else {
+                match class {
+                    CLASS_AIR => doc::AIR,
+                    CLASS_WATER | CLASS_SHORE => doc::SEA,
+                    _ => doc::LAND,
+                }
+            };
+            each(&Unit {
+                slot: slot as u16,
+                kind,
+                owner,
+                x: x.clamp(0, 255) as u8,
+                y: y.clamp(0, 255) as u8,
+                layer,
+                finished: state & STATE_FINISHED != 0,
+                inside: state & STATE_INSIDE != 0,
+            });
+        }
+    }
+
+    fn unit_kind(&self, kind: u8) -> UnitKind {
+        if kind >= UNIT_KINDS {
+            return UnitKind {
+                width: 1,
+                height: 1,
+                building: false,
+                worker: false,
+            };
+        }
+        let flags = self.kind_flags(kind);
+        // SAFETY: the game's table of two i16 (width, height) for each unit type.
+        let (width, height) = unsafe {
+            let at = self.a.footprint + usize::from(kind) * 4;
+            (
+                core::ptr::read_unaligned(at as *const i16),
+                core::ptr::read_unaligned((at + 2) as *const i16),
+            )
+        };
+        UnitKind {
+            width: width.clamp(1, 255) as u8,
+            height: height.clamp(1, 255) as u8,
+            building: flags & KIND_BUILDING != 0,
+            worker: flags & KIND_WORKER != 0,
+        }
+    }
+
+    fn kill(&mut self, slot: u16) {
+        let (base, count) = self.unit_array();
+        if usize::from(slot) >= count {
+            return;
+        }
+        let record = base + usize::from(slot) * UNIT_SIZE;
+        // SAFETY: the game's own kill routine on a living unit's record, on the main thread
+        // inside the step.
+        unsafe { core::mem::transmute::<usize, KillFn>(self.a.kill)(record as *mut c_void) };
+    }
+
+    fn create(&mut self, x: u8, y: u8, kind: u8, owner: u8) -> bool {
+        if kind >= UNIT_KINDS {
+            return false;
+        }
+        let flags = self.kind_flags(kind);
+        if flags & KIND_BUILDING != 0 {
+            // A building that stands on a resource (an oil platform) is not made yet.
+            return flags & KIND_ON_RESOURCE == 0 && self.create_building(x, y, kind, owner);
+        }
+        let size = (self.a.footprint + usize::from(kind) * 4) as *const c_void;
+        // SAFETY: the routine the game places a trained unit with: tile, type, owner and the
+        // type's footprint entry. It searches outward for a free tile and returns the unit or null.
+        let unit = unsafe {
+            core::mem::transmute::<usize, PlaceFn>(self.a.place)(
+                u32::from(x),
+                u32::from(y),
+                u32::from(kind),
+                u32::from(owner),
+                size,
+            )
+        };
+        !unit.is_null()
+    }
+
+    fn map_side(&self) -> u8 {
+        // SAFETY: a u8 of the game.
+        unsafe { core::ptr::read_volatile(self.a.map_side as *const u8) }
+    }
+
+    fn present(&self, player: u8) -> bool {
+        player < 8 && self.a.byte(self.a.owner, player) <= 2
+    }
+
     fn in_game(&self, player: u8) -> bool {
         self.a.byte(self.a.owner, player) <= 1 && self.a.byte(self.a.result, player) == 0
     }
