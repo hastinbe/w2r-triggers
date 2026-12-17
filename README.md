@@ -24,9 +24,15 @@ What a document may use today:
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
 | Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
-Three parts of the spec are refused when the map loads, with the code `unsupported` and a JSON
-pointer to the part, so a map never half-works: the briefing (`briefing`, `act.briefing`),
-`act.nextScenario` and `act.ai`.
+One block of the spec is refused when the map loads, with the code `unsupported` and a JSON
+pointer to it, so a map never half-works: `act.ai`.
+
+Briefings and the next scenario (core 2.320.0 and newer) are the loader's own screen, not the
+game's campaign one: the document's `briefing` shows before the first step of a single-player
+match, `act.briefing` shows one during it, and the match waits for Continue. The four backgrounds
+only tint the panel. Nothing shows in a networked match or over a recording, and the game goes on
+the same either way. `act.nextScenario` names a `.pud` in the folder of the current map; after a
+win the next match starts with the setup the player chose, without touching campaign progress.
 
 Variables and text, as this version does them:
 

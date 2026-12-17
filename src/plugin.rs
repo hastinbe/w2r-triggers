@@ -956,6 +956,20 @@ impl Game for Live {
         };
     }
 
+    fn briefing(&mut self, title: &str, text: &str, background: u8) {
+        show_briefing(title, text, background);
+    }
+
+    fn next_scenario(&mut self, file: &str) {
+        let Some(host) = (unsafe { HOST.load(Ordering::Acquire).as_ref() }) else {
+            return;
+        };
+        if host.struct_size >= W2R_HOST_BRIEFING_SIZE {
+            // A refusal (a bad name) was already checked when the document was read.
+            unsafe { (host.next_scenario_set)(host.token, s(file)) };
+        }
+    }
+
     fn map_side(&self) -> u8 {
         // SAFETY: a u8 of the game.
         unsafe { core::ptr::read_volatile(self.a.map_side as *const u8) }
@@ -1497,7 +1511,12 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
                 unsafe { (host.map_load_fail)(host.token, s("unsupported"), s("/requires")) };
                 return;
             }
-            *slot = Some(Engine::new(document));
+            let engine = Engine::new(document);
+            // BRF-02: the map's own briefing, before the first step.
+            if let Some((title, text, background)) = engine.opening_briefing() {
+                show_briefing(&title, &text, background);
+            }
+            *slot = Some(engine);
             MAP_UP.store(true, Ordering::Release);
         }
         Err(fault) => {
@@ -1509,6 +1528,18 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
             );
             unsafe { (host.map_load_fail)(host.token, s(fault.code), s(&fault.pointer)) };
         }
+    }
+}
+
+/// BRF-02: asks the host to show a briefing and hold the game until the player continues. The host
+/// shows nothing in a networked match or over a recording, and an older host has no briefing; the
+/// game goes on either way.
+fn show_briefing(title: &str, text: &str, background: u8) {
+    let Some(host) = (unsafe { HOST.load(Ordering::Acquire).as_ref() }) else {
+        return;
+    };
+    if host.struct_size >= W2R_HOST_BRIEFING_SIZE && !text.is_empty() {
+        unsafe { (host.briefing_show)(host.token, s(title), s(text), u32::from(background)) };
     }
 }
 

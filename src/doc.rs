@@ -2,8 +2,7 @@
 //!
 //! This version reads nearly all of it. A document that uses a part of the spec it does not run is
 //! refused with the code `unsupported` and a JSON pointer to that part, so a map never half-works:
-//! a briefing, a unit variable's `placed`, the optional feature `terrain` and the blocks named in
-//! `LATER_ACTIONS`.
+//! the blocks named in `LATER_ACTIONS`.
 
 use core::cell::RefCell;
 use w2r_formats::json::{self, Value};
@@ -16,6 +15,20 @@ pub const MAX_DOCUMENT: usize = 1024 * 1024;
 pub const MAX_VARS: usize = 4096;
 /// The longest text after placeholders (TXT-01).
 pub const MAX_TEXT: usize = 199;
+/// The longest briefing text (BRF-01), and the longest briefing title the host shows.
+pub const MAX_BRIEFING_TEXT: usize = 2000;
+pub const MAX_BRIEFING_TITLE: usize = 64;
+/// The longest next scenario file name (NXT-01).
+pub const MAX_SCENARIO_FILE: usize = 64;
+
+/// A briefing (BRF-01): the title, the text and which of the four backgrounds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Briefing {
+    pub title: Vec<TextPart>,
+    pub text: Vec<TextPart>,
+    /// 0 human, 1 orc, 2 humanExpansion, 3 orcExpansion.
+    pub background: u8,
+}
 
 /// Why a document is refused: a validation code (VAL-01) and a JSON pointer to the place.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,6 +503,10 @@ pub enum Action {
     Preserve,
     Wait(Num),
     Comment,
+    /// BRF-02: shows a briefing and waits for Continue (single player, the local player's own).
+    Briefing(Briefing),
+    /// NXT-01: the map to start after a victory.
+    NextScenario(String),
     Text {
         text: Vec<TextPart>,
         yellow: bool,
@@ -653,11 +670,13 @@ pub struct Document {
     pub filters: Vec<Vec<Where>>,
     /// The optional features the document asks for (`requires`), as `FEATURE_` bits.
     pub features: u8,
+    /// BRF-02: shown before the first step of a single-player match.
+    pub briefing: Option<Briefing>,
     pub triggers: Vec<Trigger>,
 }
 
 /// Blocks the spec defines and this version does not run.
-const LATER_ACTIONS: [&str; 3] = ["act.briefing", "act.nextScenario", "act.ai"];
+const LATER_ACTIONS: [&str; 1] = ["act.ai"];
 
 /// The `TRIG` section's body: the 12-byte header (spec §4.2) and the document after it.
 pub fn parse_section(body: &[u8]) -> Result<Document, Fault> {
@@ -718,9 +737,6 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
         None => true,
         Some(v) => choice(v, "/gameRules", &[("off", true), ("keep", false)])?,
     };
-    if root.get("briefing").is_some() {
-        return fault("unsupported", "/briefing");
-    }
     let mut locations = Vec::new();
     let mut vars = Vec::new();
     let mut unit_vars = Vec::new();
@@ -747,6 +763,10 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
         features,
         filters: RefCell::new(Vec::new()),
     };
+    let briefing = match root.get("briefing") {
+        None => None,
+        Some(b) => Some(briefing_block(b, "/briefing", &names, true)?),
+    };
     let Some(list) = root.get("triggers") else {
         return fault("missing_field", "/triggers");
     };
@@ -769,8 +789,60 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
         unit_vars,
         filters,
         features,
+        briefing,
         triggers,
     })
+}
+
+/// A briefing's three parts (BRF-01), from the document's `briefing` object or an `act.briefing`
+/// block. The title may be left out; the text has newlines and up to 2,000 bytes.
+fn briefing_block(b: &Value, at: &str, names: &Names, top: bool) -> Result<Briefing, Fault> {
+    const BACKGROUNDS: [(&str, u8); 4] = [
+        ("human", 0),
+        ("orc", 1),
+        ("humanExpansion", 2),
+        ("orcExpansion", 3),
+    ];
+    let p = |key: &str| format!("{at}/{key}");
+    if top {
+        if b.as_object().is_none() {
+            return fault("bad_type", at);
+        }
+        keys(
+            b,
+            at,
+            &["title", "text", "background"],
+            &["text", "background"],
+        )?;
+    } else {
+        args(b, at, &["text", "background"], &["title"])?;
+    }
+    Ok(Briefing {
+        title: match b.get("title") {
+            None => Vec::new(),
+            Some(t) => template_limit(t, &p("title"), names, false, MAX_TEXT)?,
+        },
+        text: template_limit(have(b, "text"), &p("text"), names, true, MAX_BRIEFING_TEXT)?,
+        background: choice(have(b, "background"), &p("background"), &BACKGROUNDS)?,
+    })
+}
+
+/// NXT-01: a file name of 1 to 64 bytes, no path separators, ending in `.pud`.
+fn scenario_file(v: &Value, at: &str) -> Result<String, Fault> {
+    let name = text(v, at)?;
+    let bytes = name.as_bytes();
+    let plain = bytes
+        .iter()
+        .all(|&b| (0x20..=0x7e).contains(&b) && !b"\\/:*?\"<>|".contains(&b));
+    if bytes.len() < 5
+        || bytes.len() > MAX_SCENARIO_FILE
+        || !plain
+        || !name[name.len() - 4..].eq_ignore_ascii_case(".pud")
+        || name.starts_with('.')
+    {
+        return fault("bad_value", at);
+    }
+    Ok(name.to_owned())
 }
 
 /// What a block's names resolve against: the whole document's declarations (VAL-01).
@@ -812,6 +884,11 @@ fn feature_list(items: &[Value], at: &str) -> Result<u8, Fault> {
 
 fn printable(s: &str) -> bool {
     s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// As [`printable`], with newlines.
+fn printable_lines(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..=0x7e).contains(&b) || b == b'\n')
 }
 
 fn location_list(items: &[Value], at: &str) -> Result<Vec<Location>, Fault> {
@@ -1491,8 +1568,23 @@ const SPELLS: [(&str, u8, u8, AimKind); 18] = [
 
 /// A `Text` with its placeholders resolved (TXT-01): `{name}`, `{name:P1}`, `{{` and `}}`.
 fn template(v: &Value, at: &str, names: &Names) -> Result<Vec<TextPart>, Fault> {
+    template_limit(v, at, names, false, MAX_TEXT)
+}
+
+/// A `Text` with newlines allowed or not, and at most `max` bytes of literal text.
+fn template_limit(
+    v: &Value,
+    at: &str,
+    names: &Names,
+    newlines: bool,
+    max: usize,
+) -> Result<Vec<TextPart>, Fault> {
     let source = text(v, at)?;
-    if !printable(source) {
+    if !(if newlines {
+        printable_lines(source)
+    } else {
+        printable(source)
+    }) {
         return fault("bad_value", at);
     }
     let mut parts = Vec::new();
@@ -1548,7 +1640,7 @@ fn template(v: &Value, at: &str, names: &Names) -> Result<Vec<TextPart>, Fault> 
             rest = &rest[1..];
         }
     }
-    if literal_bytes > MAX_TEXT {
+    if literal_bytes > max {
         return fault("bad_value", at);
     }
     if !lit.is_empty() {
@@ -1885,6 +1977,11 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
                     Some(n) => int(n, &p("seconds"), 1, 60)? as u8,
                 },
             }
+        }
+        "act.briefing" => Action::Briefing(briefing_block(b, at, names, false)?),
+        "act.nextScenario" => {
+            args(b, at, &["map"], &[])?;
+            Action::NextScenario(scenario_file(have(b, "map"), &p("map"))?)
         }
         "act.switch" => {
             args(b, at, &["switch", "do"], &[])?;

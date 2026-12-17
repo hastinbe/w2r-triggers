@@ -136,10 +136,6 @@ fn what_this_version_does_not_run_is_refused_as_unsupported_with_its_place() {
         format!(r#"{{"format":"war2-triggers","gameRules":"keep",{extra},"triggers":[]}}"#)
     };
     assert_eq!(
-        refused(&with(r#""briefing":{"text":"x","background":"human"}"#)),
-        ("unsupported", "/briefing".into())
-    );
-    assert_eq!(
         refused(&with(
             r#""unitVars":[{"name":"Hero","scope":"player","placed":3}]"#
         )),
@@ -162,10 +158,7 @@ fn what_this_version_does_not_run_is_refused_as_unsupported_with_its_place() {
         ("bad_value", "/triggers/0/actions/0/type".into())
     );
     assert_eq!(
-        refused(&one(
-            "",
-            r#"{"type":"act.briefing","text":"x","background":"human"}"#
-        )),
+        refused(&one("", r#"{"type":"act.ai"}"#)),
         ("unsupported", "/triggers/0/actions/0/type".into())
     );
     assert_eq!(
@@ -533,7 +526,7 @@ fn unit_blocks_are_checked() {
         ("bad_type", format!("{a}/units"))
     );
     assert_eq!(
-        act(r#"{"type":"act.nextScenario","map":"two.pud"}"#),
+        act(r#"{"type":"act.ai"}"#),
         ("unsupported", format!("{a}/type"))
     );
 }
@@ -1355,4 +1348,65 @@ fn a_unit_variable_can_start_with_a_placed_unit() {
             "/unitVars/0/placed"
         );
     }
+}
+
+#[test]
+fn briefings_and_the_next_scenario_are_read_and_checked() {
+    let with = |extra: &str| {
+        format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep",{extra},"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{{"type":"act.preserve"}}]}}]}}"#
+        )
+    };
+    let d = parse_document(
+        with(r#""briefing":{"text":"Line one\nLine two","background":"orcExpansion"}"#).as_bytes(),
+    )
+    .unwrap();
+    let b = d.briefing.unwrap();
+    assert_eq!(b.background, 3);
+    assert!(b.title.is_empty());
+    for bad in [
+        r#""briefing":{"background":"orc"}"#,
+        r#""briefing":{"text":"x"}"#,
+        r#""briefing":{"text":"x","background":"elf"}"#,
+        r#""briefing":{"text":"caf\u00e9","background":"orc"}"#,
+        r#""briefing":{"text":"x","background":"orc","extra":1}"#,
+        r#""briefing":5"#,
+    ] {
+        assert!(parse_document(with(bad).as_bytes()).is_err(), "{bad}");
+    }
+    // The text may be 2,000 bytes; a title only 199.
+    let long = "x".repeat(2000);
+    assert!(
+        parse_document(
+            with(&format!(
+                r#""briefing":{{"text":"{long}","background":"orc"}}"#
+            ))
+            .as_bytes()
+        )
+        .is_ok()
+    );
+    let longer = "x".repeat(2001);
+    assert!(
+        parse_document(
+            with(&format!(
+                r#""briefing":{{"text":"{longer}","background":"orc"}}"#
+            ))
+            .as_bytes()
+        )
+        .is_err()
+    );
+    let act = |block: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{block}]}}]}}"#
+        );
+        parse_document(json.as_bytes())
+    };
+    assert!(act(r#"{"type":"act.briefing","text":"x","background":"human"}"#).is_ok());
+    assert!(act(r#"{"type":"act.briefing","text":"x"}"#).is_err());
+    assert!(act(r#"{"type":"act.nextScenario","map":"Two.pud"}"#).is_ok());
+    for bad in ["Two", "..\\\\Two.pud", "a/b.pud", "Two.txt", ".pud", ""] {
+        let block = format!(r#"{{"type":"act.nextScenario","map":"{bad}"}}"#);
+        assert_eq!(act(&block).unwrap_err().code, "bad_value", "{bad}");
+    }
+    assert_eq!(act(r#"{"type":"act.ai"}"#).unwrap_err().code, "unsupported");
 }
