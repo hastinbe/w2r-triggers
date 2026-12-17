@@ -810,14 +810,21 @@ impl Game for Live {
         let Some(record) = self.record(slot) else {
             return;
         };
+        // The game's routine for a unit that changes sides counts a rescue for the new owner
+        // whatever the reason. A rescue is the game's own event (a unit freed by one that walks
+        // up to it), not something a trigger does, so the counter is put back as it was.
+        let rescued = (self.a.rescued + usize::from(owner & 15) * 2) as *mut u16;
         // SAFETY: the game's own routine for a unit that changes sides, on a living unit's record,
-        // on the main thread inside the step. The last argument: no message to the players.
+        // on the main thread inside the step, and its u16 counter for the new owner. The last
+        // argument: no message to the players.
         unsafe {
+            let before = core::ptr::read_unaligned(rescued);
             core::mem::transmute::<usize, GiveFn>(self.a.change_owner)(
                 record as *mut c_void,
                 u32::from(owner),
                 0,
-            )
+            );
+            core::ptr::write_unaligned(rescued, before);
         };
     }
 

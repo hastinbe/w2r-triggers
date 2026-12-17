@@ -67,7 +67,8 @@ The rest, as this version does it:
   alliance table calls an ally, or not. `cond.opponents` counts with the named player's own side
   too. `cond.allied` and `cond.commandMost` are true when there is nobody to compare with.
 - Memory values are the game's own counters. `unitsAlive` and `buildingsStanding` count unfinished
-  ones too. `rescued` goes up for a unit that comes to a player through `act.give` as well.
+  ones too. `rescued` is the game's own count of units freed; `act.give` does not add to it (the game's routine
+  would, and the plugin puts the counter back).
 - The countdown is shown at the top of the screen as minutes and seconds at the speed the game is
   running at. It counts game steps, so it is the same on every machine; only the text is local.
 - `act.cast` gives the caster the spell as a player's click does, and the game takes the mana when

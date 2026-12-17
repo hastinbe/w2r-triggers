@@ -14,7 +14,7 @@ source = "git+https://github.com/hastinbe/w2r-sdk?rev=c6b9db6#c6b9db6f49bdfdc627
 
 [[package]]
 name = "w2r-triggers"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "w2r-abi",
  "w2r-formats",
