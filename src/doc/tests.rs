@@ -140,25 +140,33 @@ fn what_this_version_does_not_run_is_refused_as_unsupported_with_its_place() {
         ("unsupported", "/briefing".into())
     );
     assert_eq!(
-        refused(&with(r#""unitVars":[{"name":"Hero","placed":3}]"#)),
-        ("unsupported", "/unitVars/0/placed".into())
+        refused(&with(
+            r#""unitVars":[{"name":"Hero","scope":"player","placed":3}]"#
+        )),
+        ("bad_value", "/unitVars/0/placed".into())
+    );
+    // OPT-01: this engine runs every optional feature; one it does not know, or one listed
+    // twice, is a bad value.
+    assert_eq!(
+        refused(&with(r#""requires":["jump"]"#)),
+        ("bad_value", "/requires/0".into())
     );
     assert_eq!(
-        refused(&with(r#""requires":["timer"]"#)),
-        ("unsupported", "/requires/0".into())
+        refused(&with(r#""requires":["timer","timer"]"#)),
+        ("bad_value", "/requires/1".into())
     );
     assert_eq!(refused(&with(r#""vars":{}"#)), ("bad_type", "/vars".into()));
+    // A block of an optional feature the document does not list.
     assert_eq!(
         refused(&one("", r#"{"type":"act.timer","mod":"set","n":5}"#)),
-        ("unsupported", "/triggers/0/actions/0/type".into())
+        ("bad_value", "/triggers/0/actions/0/type".into())
     );
     assert_eq!(
         refused(&one(
-            r#"{"type":"cond.kills","player":"P1","cmp":"atLeast","n":1,"of":"units"}"#,
-            ""
-        ))
-        .0,
-        "unsupported"
+            "",
+            r#"{"type":"act.briefing","text":"x","background":"human"}"#
+        )),
+        ("unsupported", "/triggers/0/actions/0/type".into())
     );
     assert_eq!(
         refused(&one("", r#"{"type":"act.dance"}"#)),
@@ -172,13 +180,6 @@ fn what_this_version_does_not_run_is_refused_as_unsupported_with_its_place() {
     assert_eq!(
         refused(&one("", r#"{"type":"act.wait","n":{"var":"score"}}"#)),
         ("unknown_name", "/triggers/0/actions/0/n/var".into())
-    );
-    assert_eq!(
-        refused(&one(
-            "",
-            r#"{"type":"act.resources","player":"Foes","mod":"set","n":0,"resource":"gold"}"#
-        )),
-        ("unsupported", "/triggers/0/actions/0/player".into())
     );
 }
 
@@ -390,7 +391,8 @@ fn locations_and_the_unit_blocks_are_read() {
             count: Num::N(0),
             unit: UnitFilter::Men,
             player: Players::All,
-            location: 0
+            location: 0,
+            filters: 0
         })
     );
     assert_eq!(
@@ -399,7 +401,8 @@ fn locations_and_the_unit_blocks_are_read() {
             count: Num::N(2),
             unit: UnitFilter::Workers,
             player: Players::Neutral,
-            location: 1
+            location: 1,
+            filters: 0
         })
     );
 }
@@ -481,8 +484,8 @@ fn unit_blocks_are_checked() {
         ("missing_field", format!("{c}/unit"))
     );
     assert_eq!(
-        cond(r#""player":"Foes","cmp":"atLeast","n":1,"unit":"any""#),
-        ("unsupported", format!("{c}/player"))
+        cond(r#""player":"Nobody","cmp":"atLeast","n":1,"unit":"any""#),
+        ("bad_value", format!("{c}/player"))
     );
     assert_eq!(
         act(r#"{"type":"act.create","count":0,"unit":0,"location":1,"player":"P1"}"#),
@@ -514,8 +517,8 @@ fn unit_blocks_are_checked() {
         ("unknown_name", format!("{a}/units/var"))
     );
     assert_eq!(
-        act(r#"{"type":"act.kill","units":{"unit":"any","player":"P1","where":[]}}"#),
-        ("unsupported", format!("{a}/units/where"))
+        act(r#"{"type":"act.kill","units":{"unit":"any","player":"P1","where":[{"speed":1}]}}"#),
+        ("unknown_field", format!("{a}/units/where/0/speed"))
     );
     assert_eq!(
         act(r#"{"type":"act.kill","units":{"unit":"any"}}"#),
@@ -530,7 +533,7 @@ fn unit_blocks_are_checked() {
         ("bad_type", format!("{a}/units"))
     );
     assert_eq!(
-        act(r#"{"type":"act.cast","units":{"unit":"any","player":"P1"},"spell":"slow"}"#),
+        act(r#"{"type":"act.nextScenario","map":"two.pud"}"#),
         ("unsupported", format!("{a}/type"))
     );
 }
@@ -750,8 +753,8 @@ fn variable_mistakes_are_refused() {
         ("bad_value", format!("{A0}/from/random"))
     );
     assert_eq!(
-        act(r#"{"type":"act.var.copy","var":"wave","from":{"mem":"gold"}}"#),
-        ("unsupported", format!("{A0}/from/mem"))
+        act(r#"{"type":"act.var.copy","var":"wave","from":{"mem":"mana"}}"#),
+        ("bad_value", format!("{A0}/from/mem"))
     );
     assert_eq!(
         act(r#"{"type":"act.var.copy","var":"wave","from":{"unit":"Hero","field":"speed"}}"#),
@@ -866,11 +869,13 @@ fn unit_variables_and_the_blocks_that_use_them_are_read() {
         [
             UnitVar {
                 name: "Hero".into(),
-                per_player: false
+                per_player: false,
+                placed: None
             },
             UnitVar {
                 name: "Scout".into(),
-                per_player: true
+                per_player: true,
+                placed: None
             }
         ]
     );
@@ -1020,7 +1025,334 @@ fn unit_block_mistakes_are_refused() {
         ("unknown_field", format!("{A0}/location"))
     );
     assert_eq!(
-        act(r#"{"type":"act.invincible","units":{"var":"Hero"},"on":true}"#),
-        ("unsupported", format!("{A0}/type"))
+        act(r#"{"type":"act.invincible","units":{"var":"Hero"},"do":"on"}"#),
+        ("bad_value", format!("{A0}/type"))
     );
+}
+
+/// A document with every optional feature this engine runs, the test variables and one trigger.
+fn with_all(conditions: &str, actions: &str) -> String {
+    with_vars(conditions, actions).replacen(
+        r#""locations""#,
+        r#""requires":["timer","invincible","commandMost"],"locations""#,
+        1,
+    )
+}
+
+#[test]
+fn the_rest_of_the_blocks_are_read() {
+    let d = parse_document(
+        with_all(
+            r#"{"type":"cond.timer","cmp":"atMost","n":0},
+               {"type":"cond.commandMost","unit":"men","location":1},
+               {"type":"cond.kills","player":"Foes","cmp":"atLeast","n":3,"of":"both"},
+               {"type":"cond.opponents","player":"Current","cmp":"exactly","n":0},
+               {"type":"cond.mem","value":"unitsLost","player":"P2","cmp":"atLeast","n":{"var":"wave"}},
+               {"type":"cond.allied","player":"P1","with":"Allies","mutual":true}"#,
+            r#"{"type":"act.timer","mod":"set","n":900},{"type":"act.timer.pause"},{"type":"act.timer.resume"},
+               {"type":"act.cast","caster":"Hero","spell":"bloodlust","target":{"var":"Scout","player":"P2"}},
+               {"type":"act.cast","caster":"Hero","spell":"blizzard","location":1,"free":true},
+               {"type":"act.cast","caster":"Hero","spell":"raiseDead"},
+               {"type":"act.invincible","units":{"var":"Hero"},"do":"toggle"},
+               {"type":"act.mine","units":{"unit":92,"player":"Neutral"},"mod":"add","n":5000},
+               {"type":"act.mem","value":"gold","mod":"set","n":0},
+               {"type":"act.transform","units":{"unit":0,"player":"Current"},"to":8},
+               {"type":"act.alliance","player":"Current","with":"Computers","do":"ally"},
+               {"type":"act.vision","player":"P1","with":"P2","do":"unshare","mutual":false},
+               {"type":"act.reveal","players":"Humans","location":1},
+               {"type":"act.allow","player":"All","what":"spell","id":11,"allow":true},
+               {"type":"act.var.copy","var":"wave","from":{"mem":"kills","player":"P3"}},
+               {"type":"act.kill","units":{"count":2,"unit":"men","player":"Foes","where":[
+                   {"hp":"atMost","n":50,"percent":true},{"mana":"atLeast","n":{"var":"wave"}},
+                   {"finished":true},{"carrying":"gold"},{"type":"workers"}]}},
+               {"type":"act.remove","units":{"unit":"any","player":"P1","where":[{"carrying":"none"}]}}"#,
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        d.features,
+        FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST
+    );
+    let t = &d.triggers[0];
+    let wave = Num::Var(VarRef {
+        var: 0,
+        player: None,
+    });
+    let hero = UnitRef {
+        var: 0,
+        player: None,
+    };
+    assert_eq!(
+        t.conditions,
+        [
+            Condition::Timer {
+                cmp: Cmp::AtMost,
+                n: Num::N(0)
+            },
+            Condition::CommandMost {
+                unit: UnitFilter::Men,
+                location: 1
+            },
+            Condition::Kills {
+                player: Players::Foes,
+                cmp: Cmp::AtLeast,
+                n: Num::N(3),
+                of: KillsOf::Both
+            },
+            Condition::Opponents {
+                player: Who::Current,
+                cmp: Cmp::Exactly,
+                n: Num::N(0)
+            },
+            Condition::Mem {
+                value: Mem::UnitsLost,
+                player: Who::P(1),
+                cmp: Cmp::AtLeast,
+                n: wave
+            },
+            Condition::Allied {
+                player: Who::P(0),
+                with: Players::Allies,
+                mutual: true
+            },
+        ]
+    );
+    assert_eq!(
+        t.actions[..6],
+        [
+            Action::Timer {
+                modify: Mod::Set,
+                n: Num::N(900)
+            },
+            Action::TimerPause(true),
+            Action::TimerPause(false),
+            Action::Cast {
+                caster: hero,
+                spell: Spell { order: 49, bit: 11 },
+                aim: Aim::Unit(UnitRef {
+                    var: 1,
+                    player: Some(Who::P(1))
+                }),
+                free: false
+            },
+            Action::Cast {
+                caster: hero,
+                spell: Spell { order: 47, bit: 9 },
+                aim: Aim::Location(1),
+                free: true
+            },
+            // The game's bits skip 12, so Raise Dead (order 50) is bit 13.
+            Action::Cast {
+                caster: hero,
+                spell: Spell { order: 50, bit: 13 },
+                aim: Aim::Caster,
+                free: false
+            },
+        ]
+    );
+    assert_eq!(
+        t.actions[8..15],
+        [
+            Action::Mem {
+                value: Mem::Gold,
+                player: Players::Current,
+                modify: Mod::Set,
+                n: Num::N(0)
+            },
+            Action::Transform {
+                units: Units::Pick {
+                    count: Num::N(0),
+                    unit: UnitFilter::Type(0),
+                    player: Players::Current,
+                    location: 0,
+                    filters: 0
+                },
+                to: 8
+            },
+            // `mutual` is true when left out.
+            Action::Alliance {
+                player: Players::Current,
+                with: Players::Computers,
+                ally: true,
+                mutual: true
+            },
+            Action::Vision {
+                player: Players::P(0),
+                with: Players::P(1),
+                share: false,
+                mutual: false
+            },
+            Action::Reveal {
+                players: Players::Humans,
+                location: 1
+            },
+            Action::Allow {
+                player: Players::All,
+                what: Allow::Spell,
+                id: 11,
+                allow: true
+            },
+            Action::VarCopy {
+                var: VarTarget {
+                    var: 0,
+                    players: None
+                },
+                from: From::Mem(Mem::Kills, Who::P(2))
+            },
+        ]
+    );
+    // The two `where` lists are kept in the document, numbered from 1 in the selections.
+    assert!(matches!(
+        t.actions[15],
+        Action::Kill(Units::Pick { filters: 1, .. })
+    ));
+    assert!(matches!(
+        t.actions[16],
+        Action::Remove(Units::Pick { filters: 2, .. })
+    ));
+    assert_eq!(
+        d.filters,
+        [
+            vec![
+                Where::Hp {
+                    cmp: Cmp::AtMost,
+                    n: Num::N(50),
+                    percent: true
+                },
+                Where::Mana {
+                    cmp: Cmp::AtLeast,
+                    n: wave
+                },
+                Where::Finished(true),
+                Where::Carrying(Cargo::Gold),
+                Where::Type(UnitFilter::Workers),
+            ],
+            vec![Where::Carrying(Cargo::None)],
+        ]
+    );
+}
+
+#[test]
+fn mistakes_in_the_rest_of_the_blocks_are_refused() {
+    let cond = |c: &str| refused(&with_all(c, ""));
+    let act = |a: &str| refused(&with_all("", a));
+    // §9.3: a missing target, or one of the wrong kind.
+    assert_eq!(
+        act(r#"{"type":"act.cast","caster":"Hero","spell":"bloodlust"}"#),
+        ("bad_value", format!("{A0}/target"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.cast","caster":"Hero","spell":"bloodlust","location":1}"#),
+        ("bad_value", format!("{A0}/target"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.cast","caster":"Hero","spell":"blizzard","target":"Hero"}"#),
+        ("bad_value", format!("{A0}/location"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.cast","caster":"Hero","spell":"eyeOfKilrogg","location":1}"#),
+        ("bad_value", format!("{A0}/location"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.cast","caster":"Hero","spell":"lightning","location":1}"#),
+        ("bad_value", format!("{A0}/spell"))
+    );
+    // Only the three stores can be written, and never the neutral player's (PLY-02).
+    assert_eq!(
+        act(r#"{"type":"act.mem","value":"kills","mod":"set","n":0}"#),
+        ("bad_value", format!("{A0}/value"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.mem","value":"gold","player":"Neutral","mod":"set","n":0}"#),
+        ("bad_value", format!("{A0}/player"))
+    );
+    assert_eq!(
+        cond(r#"{"type":"cond.mem","value":"gold","player":"All","cmp":"exactly","n":0}"#),
+        ("bad_value", format!("{C0}/player"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.mine","units":{"var":"Hero"},"mod":"multiply","n":2}"#),
+        ("bad_value", format!("{A0}/mod"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.allow","player":"P1","what":"unit","id":32,"allow":false}"#),
+        ("bad_value", format!("{A0}/id"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.alliance","player":"P1","with":"P2","do":"marry"}"#),
+        ("bad_value", format!("{A0}/do"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.reveal","players":"P1","location":9}"#),
+        ("unknown_name", format!("{A0}/location"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.transform","units":{"var":"Hero"},"to":110}"#),
+        ("bad_value", format!("{A0}/to"))
+    );
+    assert_eq!(
+        cond(r#"{"type":"cond.opponents","player":"All","cmp":"exactly","n":0}"#),
+        ("bad_value", format!("{C0}/player"))
+    );
+    assert_eq!(
+        cond(r#"{"type":"cond.kills","player":"P1","cmp":"exactly","n":0,"of":"men"}"#),
+        ("bad_value", format!("{C0}/of"))
+    );
+    // `where`: at most 8, each one known filter with its own keys.
+    let kill = |filters: &str| {
+        act(&format!(
+            r#"{{"type":"act.kill","units":{{"unit":"any","player":"P1","where":{filters}}}}}"#
+        ))
+    };
+    assert_eq!(
+        kill(r#"[{"hp":"atLeast"}]"#),
+        ("missing_field", format!("{A0}/units/where/0/n"))
+    );
+    assert_eq!(
+        kill(r#"[{"finished":true,"n":1}]"#),
+        ("unknown_field", format!("{A0}/units/where/0/n"))
+    );
+    assert_eq!(
+        kill(r#"[{"carrying":"oil"}]"#),
+        ("bad_value", format!("{A0}/units/where/0/carrying"))
+    );
+    assert_eq!(
+        kill(r#"{"finished":true}"#),
+        ("bad_type", format!("{A0}/units/where"))
+    );
+    let nine = [r#"{"finished":true}"#; 9].join(",");
+    assert_eq!(
+        kill(&format!("[{nine}]")),
+        ("too_many", format!("{A0}/units/where"))
+    );
+    // A selection by variable takes no `where`.
+    assert_eq!(
+        act(r#"{"type":"act.kill","units":{"var":"Hero","where":[]}}"#),
+        ("unknown_field", format!("{A0}/units/where"))
+    );
+}
+
+#[test]
+fn a_unit_variable_can_start_with_a_placed_unit() {
+    let with = |extra: &str| {
+        format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep",{extra},"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{{"type":"act.preserve"}}]}}]}}"#
+        )
+    };
+    let d = parse_document(
+        with(r#""unitVars":[{"name":"Hero","placed":12},{"name":"Pal"}]"#).as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(d.unit_vars[0].placed, Some(12));
+    assert_eq!(d.unit_vars[1].placed, None);
+    for bad in ["-1", "65536", "1.5", r#""12""#] {
+        assert_eq!(
+            refused(&with(&format!(
+                r#""unitVars":[{{"name":"Hero","placed":{bad}}}]"#
+            )))
+            .1,
+            "/unitVars/0/placed"
+        );
+    }
 }

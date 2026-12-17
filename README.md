@@ -17,18 +17,16 @@ What a document may use today:
 
 | | |
 |---|---|
-| Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.command`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
-| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.hp`, `act.mana`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear` |
-| Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`; `Neutral` where units are counted, selected or given |
-| Numbers | a number, or `{"var": ...}` for a variable's value when the block runs |
-| Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location and count, or the unit a unit variable holds |
-| Top level | `cycleTicks`, `gameRules`, `locations`, `switches`, `vars`, `unitVars` |
+| Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.timer`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.mem`, `cond.command`, `cond.commandMost`, `cond.kills`, `cond.opponents`, `cond.allied`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain` |
+| Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`, `Allies`, `Foes`; `Neutral` where units are counted, selected or given |
+| Numbers | a number, `{"var": ...}` for a variable's value when the block runs, or in `act.var.copy` a memory value, a count, a unit's field or a random number |
+| Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
+| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
-Everything else in the spec is refused when the map loads, with the code `unsupported` and a JSON
-pointer to the part, so a map never half-works. That includes briefings, the countdown timer, the
-optional features (`requires`), `where` filters, a unit variable's `placed`, the `Allies` and `Foes`
-groups, memory values, and the blocks for spells, invincibility, mines, transforming, alliances,
-vision, allowed units and terrain.
+Three parts of the spec are refused when the map loads, with the code `unsupported` and a JSON
+pointer to the part, so a map never half-works: the briefing (`briefing`, `act.briefing`),
+`act.nextScenario` and `act.ai`.
 
 Variables and text, as this version does them:
 
@@ -58,6 +56,39 @@ Units, as this version does them:
 - `act.hp` and `act.mana` write the value. A unit has mana when its type is a caster.
 - `act.location` can move a location off the map; its centre is then taken as the nearest tile of
   the map.
+
+The rest, as this version does it:
+
+- A unit variable's `placed` unit is found at the first step: the unit on the tile the map's `UNIT`
+  entry names, of that owner and that type, or the other race's unit of the pair. The variable is
+  empty when the game made no unit for the entry. An index past the map's units refuses the map.
+- `where` filters run in the order written, before `count`. `carrying` is for workers and tankers.
+- `Allies` and `Foes` are the players in the game that the current player's own side of the
+  alliance table calls an ally, or not. `cond.opponents` counts with the named player's own side
+  too. `cond.allied` and `cond.commandMost` are true when there is nobody to compare with.
+- Memory values are the game's own counters. `unitsAlive` and `buildingsStanding` count unfinished
+  ones too. `rescued` goes up for a unit that comes to a player through `act.give` as well.
+- The countdown is shown at the top of the screen as minutes and seconds at the speed the game is
+  running at. It counts game steps, so it is the same on every machine; only the text is local.
+- `act.cast` gives the caster the spell as a player's click does, and the game takes the mana when
+  the spell goes off. Without `free` the caster's player must have researched the spell; with it
+  the caster is first given the spell's cost in mana (up to the 255 a unit can hold). `fireball` is
+  accepted as a spell name though the spec's table leaves it out.
+- `act.invincible`: damage to the unit is dropped in the game's damage routine. The mark is on the
+  unit, so it stays through `act.give`, and it ends with the unit.
+- `act.mine` counts in loads of 100, as the game does. A mine set below one load is destroyed, as
+  when a worker takes its last load.
+- `act.transform` uses the routine research uses to turn every archer into a ranger. It changes a
+  man into another man that moves the same way (land to land, air to air) and keeps the share of
+  hit points. Any other pair is left as it is; buildings are not transformed yet.
+- `act.alliance` writes the game's alliance table and brings the colours on the minimap up to date.
+  `act.vision` writes the game's shared-vision bits. `act.reveal` lifts the fog once: the place is
+  explored, and the game darkens it again when no unit sees it.
+- `act.allow` takes the bit number in the game's tables as `id` (0 to 31). Allowing a spell also
+  marks it researched.
+- `act.terrain` runs the game's own routines a tile at a time, the ones a demolition runs: trees
+  become stumps, rocks and walls go, the tiles next to them are redrawn and the pathing regions
+  join. Tiles are cleared from the open ground inwards so each one joins the ground next to it.
 
 How a match ends:
 

@@ -1,14 +1,11 @@
 //! The trigger document (spec §3, §4): the `TRIG` section's header and its JSON, parsed and checked.
 //!
-//! This version reads a subset. A document that uses a part of the spec it does not run yet is
-//! refused with the code `unsupported` and a JSON pointer to that part, so a map never half-works.
-//!
-//! What it reads: locations, switches, variables and unit variables; value references
-//! (`{"var": ...}`) wherever a number is taken; the conditions and actions in [`Condition`] and
-//! [`Action`]. Not yet: briefings, optional features, `where` filters, a unit variable's `placed`,
-//! the `Allies`/`Foes` groups, memory values and the blocks named in `LATER_CONDITIONS` and
+//! This version reads nearly all of it. A document that uses a part of the spec it does not run is
+//! refused with the code `unsupported` and a JSON pointer to that part, so a map never half-works:
+//! a briefing, a unit variable's `placed`, the optional feature `terrain` and the blocks named in
 //! `LATER_ACTIONS`.
 
+use core::cell::RefCell;
 use w2r_formats::json::{self, Value};
 
 /// The newest section format read.
@@ -60,6 +57,10 @@ pub enum Players {
     All,
     Humans,
     Computers,
+    /// In the game, not the current player, and allied with it in the game's alliance table.
+    Allies,
+    /// In the game, not the current player, and not allied with it.
+    Foes,
     /// The neutral player (15): only where units are selected, counted or given.
     Neutral,
 }
@@ -114,6 +115,8 @@ pub struct Var {
 pub struct UnitVar {
     pub name: String,
     pub per_player: bool,
+    /// UV-03: the map's placed unit it starts with, by its place in the `UNIT` section.
+    pub placed: Option<u16>,
 }
 
 /// A variable to read: its place in [`Document::vars`], and whose value for a per-player one
@@ -184,6 +187,26 @@ pub enum UnitFilter {
     Workers,
 }
 
+/// What a worker carries, for a `where` filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cargo {
+    Gold,
+    Lumber,
+    /// Gold, lumber, or a tanker's oil.
+    Any,
+    None,
+}
+
+/// One `where` filter of a selection (UNI-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Where {
+    Hp { cmp: Cmp, n: Num, percent: bool },
+    Mana { cmp: Cmp, n: Num },
+    Finished(bool),
+    Carrying(Cargo),
+    Type(UnitFilter),
+}
+
 /// A unit selection (UNI-01).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Units {
@@ -196,8 +219,103 @@ pub enum Units {
         player: Players,
         /// 0: anywhere.
         location: u8,
+        /// 0: no `where`; else one more than the list's place in [`Document::filters`].
+        filters: u16,
     },
 }
+
+/// A named game value (spec §9.4). Each is one number for each player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mem {
+    Gold,
+    Lumber,
+    Oil,
+    GoldMined,
+    LumberMined,
+    OilMined,
+    UnitsAlive,
+    BuildingsStanding,
+    UnitsLost,
+    BuildingsLost,
+    Kills,
+    Razings,
+    Rescued,
+    Delivered,
+    /// 0 human, 1 orc.
+    Race,
+    /// 0 human, 1 computer, 2 passive, 3 none.
+    Controller,
+}
+
+impl Mem {
+    /// Only the three stores can be written.
+    pub fn writable(self) -> bool {
+        matches!(self, Mem::Gold | Mem::Lumber | Mem::Oil)
+    }
+}
+
+/// What of a player's kills `cond.kills` counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillsOf {
+    Units,
+    Buildings,
+    Both,
+}
+
+/// What a spell is aimed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aim {
+    Unit(UnitRef),
+    Location(u8),
+    /// A spell with no target in the spec: it is cast where the caster stands.
+    Caster,
+}
+
+/// A spell of `act.cast`: the game's order id, and the bit that says a player knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spell {
+    pub order: u8,
+    pub bit: u8,
+}
+
+/// `on`, `off` or `toggle` of `act.invincible`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    On,
+    Off,
+    Toggle,
+}
+
+/// Which of the game's tables `act.allow` changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Allow {
+    Unit,
+    Upgrade,
+    Spell,
+}
+
+/// What `act.terrain` clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Terrain {
+    Trees,
+    Rocks,
+    Walls,
+}
+
+/// Optional features (spec §8.1), as bits of [`Document::features`].
+pub const FEATURE_TIMER: u8 = 1;
+pub const FEATURE_INVINCIBLE: u8 = 2;
+pub const FEATURE_COMMAND_MOST: u8 = 4;
+pub const FEATURE_TERRAIN: u8 = 8;
+/// The optional features this engine runs (OPT-02).
+pub const FEATURES: u8 =
+    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN;
+const FEATURE_NAMES: [(&str, u8); 4] = [
+    ("timer", FEATURE_TIMER),
+    ("invincible", FEATURE_INVINCIBLE),
+    ("commandMost", FEATURE_COMMAND_MOST),
+    ("terrain", FEATURE_TERRAIN),
+];
 
 /// How `act.uvar.set` chooses among the selected units (UV-05).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +347,7 @@ pub enum From {
     /// How many units are selected.
     Count(Units),
     Unit(UnitRef, Field),
+    Mem(Mem, Who),
 }
 
 /// An order of `act.order`, with the game's order id in [`Order::id`].
@@ -327,6 +446,41 @@ pub enum Condition {
         unit: UnitRef,
         other: UnitRef,
     },
+    /// The countdown compared to `n`.
+    Timer {
+        cmp: Cmp,
+        n: Num,
+    },
+    /// The current player has more finished matching units there than each other player in the
+    /// game; a tie is false.
+    CommandMost {
+        unit: UnitFilter,
+        location: u8,
+    },
+    Kills {
+        player: Players,
+        cmp: Cmp,
+        n: Num,
+        of: KillsOf,
+    },
+    /// The players in the game other than `player` that it is not allied with.
+    Opponents {
+        player: Who,
+        cmp: Cmp,
+        n: Num,
+    },
+    Mem {
+        value: Mem,
+        player: Who,
+        cmp: Cmp,
+        n: Num,
+    },
+    /// `player` treats every one of `with` as an ally (and they it, when `mutual`).
+    Allied {
+        player: Who,
+        with: Players,
+        mutual: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,6 +568,66 @@ pub enum Action {
     UvarClear {
         var: UnitRef,
     },
+    /// Changes the countdown (VAR-05).
+    Timer {
+        modify: Mod,
+        n: Num,
+    },
+    /// Pauses (`true`) or resumes the countdown.
+    TimerPause(bool),
+    Cast {
+        caster: UnitRef,
+        spell: Spell,
+        aim: Aim,
+        free: bool,
+    },
+    Invincible {
+        units: Units,
+        what: Toggle,
+    },
+    /// Changes the gold or oil left in the selected mines, oil patches and platforms.
+    Mine {
+        units: Units,
+        modify: Mod,
+        n: Num,
+    },
+    Mem {
+        value: Mem,
+        player: Players,
+        modify: Mod,
+        n: Num,
+    },
+    Transform {
+        units: Units,
+        to: u8,
+    },
+    Alliance {
+        player: Players,
+        with: Players,
+        ally: bool,
+        mutual: bool,
+    },
+    Vision {
+        player: Players,
+        with: Players,
+        share: bool,
+        mutual: bool,
+    },
+    Reveal {
+        players: Players,
+        location: u8,
+    },
+    Allow {
+        player: Players,
+        what: Allow,
+        /// The bit in the game's table: 0..=31.
+        id: u8,
+        allow: bool,
+    },
+    Terrain {
+        location: u8,
+        remove: Terrain,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,36 +649,15 @@ pub struct Document {
     pub locations: Vec<Location>,
     pub vars: Vec<Var>,
     pub unit_vars: Vec<UnitVar>,
+    /// The `where` lists of the selections, each 1 to 8 filters long.
+    pub filters: Vec<Vec<Where>>,
+    /// The optional features the document asks for (`requires`), as `FEATURE_` bits.
+    pub features: u8,
     pub triggers: Vec<Trigger>,
 }
 
 /// Blocks the spec defines and this version does not run.
-const LATER_CONDITIONS: [&str; 6] = [
-    "cond.timer",
-    "cond.commandMost",
-    "cond.kills",
-    "cond.opponents",
-    "cond.mem",
-    "cond.allied",
-];
-const LATER_ACTIONS: [&str; 16] = [
-    "act.briefing",
-    "act.nextScenario",
-    "act.timer",
-    "act.timer.pause",
-    "act.timer.resume",
-    "act.cast",
-    "act.invincible",
-    "act.mine",
-    "act.mem",
-    "act.transform",
-    "act.alliance",
-    "act.vision",
-    "act.reveal",
-    "act.allow",
-    "act.terrain",
-    "act.ai",
-];
+const LATER_ACTIONS: [&str; 3] = ["act.briefing", "act.nextScenario", "act.ai"];
 
 /// The `TRIG` section's body: the 12-byte header (spec §4.2) and the document after it.
 pub fn parse_section(body: &[u8]) -> Result<Document, Fault> {
@@ -531,6 +724,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     let mut locations = Vec::new();
     let mut vars = Vec::new();
     let mut unit_vars = Vec::new();
+    let mut features = 0u8;
     for key in ["requires", "locations", "switches", "vars", "unitVars"] {
         let Some(v) = root.get(key) else { continue };
         let at = format!("/{key}");
@@ -543,15 +737,15 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
             "switches" => switch_names(items, &at)?,
             "vars" => vars = var_list(items, &at)?,
             "unitVars" => unit_vars = unit_var_list(items, &at, &vars)?,
-            // No optional feature is implemented (OPT-01).
-            _ if items.is_empty() => {}
-            _ => return fault("unsupported", &format!("{at}/0")),
+            _ => features = feature_list(items, &at)?,
         }
     }
     let names = Names {
         locations: &locations,
         vars: &vars,
         unit_vars: &unit_vars,
+        features,
+        filters: RefCell::new(Vec::new()),
     };
     let Some(list) = root.get("triggers") else {
         return fault("missing_field", "/triggers");
@@ -566,12 +760,15 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     for (i, t) in list.iter().enumerate() {
         triggers.push(trigger(t, &format!("/triggers/{i}"), &names)?);
     }
+    let filters = names.filters.into_inner();
     Ok(Document {
         cycle_ticks,
         rules_off,
         locations,
         vars,
         unit_vars,
+        filters,
+        features,
         triggers,
     })
 }
@@ -581,6 +778,36 @@ struct Names<'a> {
     locations: &'a [Location],
     vars: &'a [Var],
     unit_vars: &'a [UnitVar],
+    features: u8,
+    /// The `where` lists read so far; they end up in [`Document::filters`].
+    filters: RefCell<Vec<Vec<Where>>>,
+}
+
+impl Names<'_> {
+    /// OPT-01: a block of an optional feature the document does not list is `bad_value`.
+    fn feature(&self, bit: u8, at: &str) -> Result<(), Fault> {
+        if self.features & bit == 0 {
+            return fault("bad_value", &format!("{at}/type"));
+        }
+        Ok(())
+    }
+}
+
+/// `requires` (OPT-01): each a known feature, once; one this engine does not run fails the load.
+fn feature_list(items: &[Value], at: &str) -> Result<u8, Fault> {
+    let mut features = 0u8;
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("{at}/{i}");
+        let bit = choice(item, &at, &FEATURE_NAMES)?;
+        if features & bit != 0 {
+            return fault("bad_value", &at);
+        }
+        if FEATURES & bit == 0 {
+            return fault("unsupported", &at);
+        }
+        features |= bit;
+    }
+    Ok(features)
 }
 
 fn printable(s: &str) -> bool {
@@ -749,12 +976,17 @@ fn unit_var_list(items: &[Value], at: &str, vars: &[Var]) -> Result<Vec<UnitVar>
             return fault("bad_value", &format!("{at}/name"));
         }
         let per_player = per_player(item, &at)?;
-        if item.get("placed").is_some() {
-            return fault("unsupported", &format!("{at}/placed"));
-        }
+        let placed = match item.get("placed") {
+            None => None,
+            // A placed unit is one unit: a variable with a value for each player cannot start
+            // with it.
+            Some(_) if per_player => return fault("bad_value", &format!("{at}/placed")),
+            Some(v) => Some(int(v, &format!("{at}/placed"), 0, u32::from(u16::MAX))? as u16),
+        };
         out.push(UnitVar {
             name: name.to_owned(),
             per_player,
+            placed,
         });
     }
     Ok(out)
@@ -849,9 +1081,9 @@ fn players(v: &Value, at: &str, neutral: bool) -> Result<Players, Fault> {
         "All" => Ok(Players::All),
         "Humans" => Ok(Players::Humans),
         "Computers" => Ok(Players::Computers),
+        "Allies" => Ok(Players::Allies),
+        "Foes" => Ok(Players::Foes),
         "Neutral" if neutral => Ok(Players::Neutral),
-        // In the spec, not run yet: they need the game's alliance table.
-        "Allies" | "Foes" => fault("unsupported", at),
         _ => fault("bad_value", at),
     }
 }
@@ -1101,13 +1333,82 @@ fn unit_filter(v: &Value, at: &str) -> Result<UnitFilter, Fault> {
     Ok(UnitFilter::Type(unit_type(v, at)?))
 }
 
-/// A unit selection (UNI-01). `where` filters are not read yet.
+/// One `where` filter (UNI-04): an object whose first key says which it is.
+fn filter(v: &Value, at: &str, names: &Names) -> Result<Where, Fault> {
+    let Some(pairs) = v.as_object() else {
+        return fault("bad_type", at);
+    };
+    let p = |key: &str| format!("{at}/{key}");
+    if let Some(cmp) = v.get("hp") {
+        keys(v, at, &["hp", "n", "percent"], &["n"])?;
+        return Ok(Where::Hp {
+            cmp: choice(cmp, &p("hp"), &CMP)?,
+            n: num(have(v, "n"), &p("n"), 0, INT_MAX, names)?,
+            percent: flag(v, at, "percent")?,
+        });
+    }
+    if let Some(cmp) = v.get("mana") {
+        keys(v, at, &["mana", "n"], &["n"])?;
+        return Ok(Where::Mana {
+            cmp: choice(cmp, &p("mana"), &CMP)?,
+            n: num(have(v, "n"), &p("n"), 0, INT_MAX, names)?,
+        });
+    }
+    if let Some(finished) = v.get("finished") {
+        keys(v, at, &["finished"], &[])?;
+        return Ok(Where::Finished(boolean(finished, &p("finished"))?));
+    }
+    if let Some(cargo) = v.get("carrying") {
+        keys(v, at, &["carrying"], &[])?;
+        const CARGO: [(&str, Cargo); 4] = [
+            ("gold", Cargo::Gold),
+            ("lumber", Cargo::Lumber),
+            ("any", Cargo::Any),
+            ("none", Cargo::None),
+        ];
+        return Ok(Where::Carrying(choice(cargo, &p("carrying"), &CARGO)?));
+    }
+    if let Some(kind) = v.get("type") {
+        keys(v, at, &["type"], &[])?;
+        return Ok(Where::Type(unit_filter(kind, &p("type"))?));
+    }
+    match pairs.first() {
+        Some((key, _)) => fault("unknown_field", &p(key)),
+        None => fault("missing_field", at),
+    }
+}
+
+/// A selection's `where` list, kept in `names`: 0 for none, else its place plus one.
+fn filters(v: &Value, at: &str, names: &Names) -> Result<u16, Fault> {
+    let Some(list) = v.get("where") else {
+        return Ok(0);
+    };
+    let at = format!("{at}/where");
+    let Some(items) = list.as_array() else {
+        return fault("bad_type", &at);
+    };
+    if items.len() > 8 {
+        return fault("too_many", &at);
+    }
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        out.push(filter(item, &format!("{at}/{i}"), names)?);
+    }
+    let mut kept = names.filters.borrow_mut();
+    if kept.len() >= usize::from(u16::MAX) - 1 {
+        return fault("too_many", &at);
+    }
+    kept.push(out);
+    Ok(kept.len() as u16)
+}
+
+/// A unit selection (UNI-01).
 fn units(v: &Value, at: &str, names: &Names) -> Result<Units, Fault> {
     if v.as_object().is_none() {
         return fault("bad_type", at);
-    }
-    if v.get("where").is_some() {
-        return fault("unsupported", &format!("{at}/where"));
     }
     if v.get("var").is_some() {
         return Ok(Units::Var(unit_ref(v, at, names)?));
@@ -1115,7 +1416,7 @@ fn units(v: &Value, at: &str, names: &Names) -> Result<Units, Fault> {
     keys(
         v,
         at,
-        &["count", "unit", "player", "location"],
+        &["count", "unit", "player", "location", "where"],
         &["unit", "player"],
     )?;
     Ok(Units::Pick {
@@ -1126,8 +1427,67 @@ fn units(v: &Value, at: &str, names: &Names) -> Result<Units, Fault> {
         unit: unit_filter(have(v, "unit"), &format!("{at}/unit"))?,
         player: players(have(v, "player"), &format!("{at}/player"), true)?,
         location: location_or_anywhere(v, at, names)?,
+        filters: filters(v, at, names)?,
     })
 }
+
+const MEM: [(&str, Mem); 16] = [
+    ("gold", Mem::Gold),
+    ("lumber", Mem::Lumber),
+    ("oil", Mem::Oil),
+    ("goldMined", Mem::GoldMined),
+    ("lumberMined", Mem::LumberMined),
+    ("oilMined", Mem::OilMined),
+    ("unitsAlive", Mem::UnitsAlive),
+    ("buildingsStanding", Mem::BuildingsStanding),
+    ("unitsLost", Mem::UnitsLost),
+    ("buildingsLost", Mem::BuildingsLost),
+    ("kills", Mem::Kills),
+    ("razings", Mem::Razings),
+    ("rescued", Mem::Rescued),
+    ("delivered", Mem::Delivered),
+    ("race", Mem::Race),
+    ("controller", Mem::Controller),
+];
+
+/// The player of a memory value that is read: the current one when left out (PLY-02).
+fn mem_player(holder: &Value, at: &str) -> Result<Who, Fault> {
+    match holder.get("player") {
+        None => Ok(Who::Current),
+        Some(p) => who(p, &format!("{at}/player"), false),
+    }
+}
+
+/// How a spell is aimed in the spec's table (§9.3).
+#[derive(Clone, Copy)]
+enum AimKind {
+    Unit,
+    Location,
+    None,
+}
+
+/// The spells by name: the game's order id, the bit of the known-spells word, and the target.
+/// The game's bits skip one (12) after Bloodlust. `fireball` is not in the spec's table.
+const SPELLS: [(&str, u8, u8, AimKind); 18] = [
+    ("holyVision", 38, 0, AimKind::Location),
+    ("healing", 39, 1, AimKind::Unit),
+    ("exorcism", 41, 3, AimKind::Unit),
+    ("flameShield", 42, 4, AimKind::Unit),
+    ("fireball", 43, 5, AimKind::Location),
+    ("slow", 44, 6, AimKind::Unit),
+    ("invisibility", 45, 7, AimKind::Unit),
+    ("polymorph", 46, 8, AimKind::Unit),
+    ("blizzard", 47, 9, AimKind::Location),
+    ("eyeOfKilrogg", 48, 10, AimKind::None),
+    ("bloodlust", 49, 11, AimKind::Unit),
+    ("raiseDead", 50, 13, AimKind::None),
+    ("deathCoil", 51, 14, AimKind::Unit),
+    ("whirlwind", 52, 15, AimKind::Location),
+    ("haste", 53, 16, AimKind::Unit),
+    ("unholyArmor", 54, 17, AimKind::Unit),
+    ("runes", 55, 18, AimKind::Location),
+    ("deathAndDecay", 56, 19, AimKind::Location),
+];
 
 /// A `Text` with its placeholders resolved (TXT-01): `{name}`, `{name:P1}`, `{{` and `}}`.
 fn template(v: &Value, at: &str, names: &Names) -> Result<Vec<TextPart>, Fault> {
@@ -1304,9 +1664,71 @@ fn condition(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Condition
                 other: unit("other")?,
             }
         }
-        k if LATER_CONDITIONS.contains(&k) => return fault("unsupported", &p("type")),
+        "cond.timer" => {
+            names.feature(FEATURE_TIMER, at)?;
+            args(b, at, &["cmp", "n"], &[])?;
+            Condition::Timer {
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, TICKS_MAX, names)?,
+            }
+        }
+        "cond.commandMost" => {
+            names.feature(FEATURE_COMMAND_MOST, at)?;
+            args(b, at, &["unit"], &["location"])?;
+            Condition::CommandMost {
+                unit: unit_filter(have(b, "unit"), &p("unit"))?,
+                location: location_or_anywhere(b, at, names)?,
+            }
+        }
+        "cond.kills" => {
+            args(b, at, &["player", "cmp", "n", "of"], &[])?;
+            const OF: [(&str, KillsOf); 3] = [
+                ("units", KillsOf::Units),
+                ("buildings", KillsOf::Buildings),
+                ("both", KillsOf::Both),
+            ];
+            Condition::Kills {
+                player: players(have(b, "player"), &p("player"), false)?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+                of: choice(have(b, "of"), &p("of"), &OF)?,
+            }
+        }
+        "cond.opponents" => {
+            args(b, at, &["player", "cmp", "n"], &[])?;
+            Condition::Opponents {
+                player: who(have(b, "player"), &p("player"), false)?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "cond.mem" => {
+            args(b, at, &["value", "cmp", "n"], &["player"])?;
+            Condition::Mem {
+                value: choice(have(b, "value"), &p("value"), &MEM)?,
+                player: mem_player(b, at)?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "cond.allied" => {
+            args(b, at, &["player", "with"], &["mutual"])?;
+            Condition::Allied {
+                player: who(have(b, "player"), &p("player"), false)?,
+                with: players(have(b, "with"), &p("with"), false)?,
+                mutual: flag(b, at, "mutual")?,
+            }
+        }
         _ => return fault("unknown_block", &p("type")),
     })
+}
+
+/// An optional bool argument that is true when left out.
+fn flag_on(block: &Value, at: &str, key: &str) -> Result<bool, Fault> {
+    match block.get(key) {
+        None => Ok(true),
+        Some(v) => boolean(v, &format!("{at}/{key}")),
+    }
 }
 
 /// A `mod` for a game value: `multiply`, `divide` and `mod` are for variables only (VAR-02).
@@ -1358,8 +1780,12 @@ fn from(v: &Value, at: &str, target: &Var, names: &Names) -> Result<From, Fault>
             choice(have(v, "field"), &p("field"), &FIELD)?,
         ));
     }
-    if v.get("mem").is_some() {
-        return fault("unsupported", &p("mem"));
+    if let Some(value) = v.get("mem") {
+        keys(v, at, &["mem", "player"], &[])?;
+        return Ok(From::Mem(
+            choice(value, &p("mem"), &MEM)?,
+            mem_player(v, at)?,
+        ));
     }
     match pairs.first() {
         Some((key, _)) => fault("unknown_field", &p(key)),
@@ -1601,6 +2027,144 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
         "act.uvar.clear" => {
             args(b, at, &["var"], &[])?;
             Action::UvarClear { var: unit("var")? }
+        }
+        "act.timer" => {
+            names.feature(FEATURE_TIMER, at)?;
+            args(b, at, &["mod", "n"], &[])?;
+            Action::Timer {
+                modify: game_mod(b, at)?,
+                n: num(have(b, "n"), &p("n"), 0, TICKS_MAX, names)?,
+            }
+        }
+        "act.timer.pause" | "act.timer.resume" => {
+            names.feature(FEATURE_TIMER, at)?;
+            args(b, at, &[], &[])?;
+            Action::TimerPause(kind == "act.timer.pause")
+        }
+        "act.cast" => {
+            args(b, at, &["caster", "spell"], &["target", "location", "free"])?;
+            let name = text(have(b, "spell"), &p("spell"))?;
+            let Some(&(_, order, bit, aim)) = SPELLS.iter().find(|(n, ..)| *n == name) else {
+                return fault("bad_value", &p("spell"));
+            };
+            // A missing target, or one of the wrong kind, is `bad_value` (§9.3).
+            let aim = match (aim, b.get("target"), b.get("location")) {
+                (AimKind::Unit, Some(t), None) => Aim::Unit(unit_ref(t, &p("target"), names)?),
+                (AimKind::Location, None, Some(l)) => {
+                    Aim::Location(location(l, &p("location"), names)?)
+                }
+                (AimKind::None, None, None) => Aim::Caster,
+                (AimKind::Unit, ..) => return fault("bad_value", &p("target")),
+                (AimKind::Location, ..) => return fault("bad_value", &p("location")),
+                (AimKind::None, Some(_), _) => return fault("bad_value", &p("target")),
+                (AimKind::None, None, Some(_)) => return fault("bad_value", &p("location")),
+            };
+            Action::Cast {
+                caster: unit("caster")?,
+                spell: Spell { order, bit },
+                aim,
+                free: flag(b, at, "free")?,
+            }
+        }
+        "act.invincible" => {
+            names.feature(FEATURE_INVINCIBLE, at)?;
+            args(b, at, &["units", "do"], &[])?;
+            const DO: [(&str, Toggle); 3] = [
+                ("on", Toggle::On),
+                ("off", Toggle::Off),
+                ("toggle", Toggle::Toggle),
+            ];
+            Action::Invincible {
+                units: selection("units")?,
+                what: choice(have(b, "do"), &p("do"), &DO)?,
+            }
+        }
+        "act.mine" => {
+            args(b, at, &["units", "mod", "n"], &[])?;
+            Action::Mine {
+                units: selection("units")?,
+                modify: game_mod(b, at)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "act.mem" => {
+            args(b, at, &["value", "mod", "n"], &["player"])?;
+            let value = choice(have(b, "value"), &p("value"), &MEM)?;
+            if !value.writable() {
+                return fault("bad_value", &p("value"));
+            }
+            Action::Mem {
+                value,
+                player: match b.get("player") {
+                    None => Players::Current,
+                    Some(who) => players(who, &p("player"), false)?,
+                },
+                modify: game_mod(b, at)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "act.transform" => {
+            args(b, at, &["units", "to"], &[])?;
+            Action::Transform {
+                units: selection("units")?,
+                to: unit_type(have(b, "to"), &p("to"))?,
+            }
+        }
+        "act.alliance" => {
+            args(b, at, &["player", "with", "do"], &["mutual"])?;
+            Action::Alliance {
+                player: players(have(b, "player"), &p("player"), false)?,
+                with: players(have(b, "with"), &p("with"), false)?,
+                ally: choice(have(b, "do"), &p("do"), &[("ally", true), ("enemy", false)])?,
+                mutual: flag_on(b, at, "mutual")?,
+            }
+        }
+        "act.vision" => {
+            args(b, at, &["player", "with", "do"], &["mutual"])?;
+            Action::Vision {
+                player: players(have(b, "player"), &p("player"), false)?,
+                with: players(have(b, "with"), &p("with"), false)?,
+                share: choice(
+                    have(b, "do"),
+                    &p("do"),
+                    &[("share", true), ("unshare", false)],
+                )?,
+                mutual: flag_on(b, at, "mutual")?,
+            }
+        }
+        "act.reveal" => {
+            args(b, at, &["players", "location"], &[])?;
+            Action::Reveal {
+                players: players(have(b, "players"), &p("players"), false)?,
+                location: location(have(b, "location"), &p("location"), names)?,
+            }
+        }
+        "act.allow" => {
+            args(b, at, &["player", "what", "id", "allow"], &[])?;
+            const WHAT: [(&str, Allow); 3] = [
+                ("unit", Allow::Unit),
+                ("upgrade", Allow::Upgrade),
+                ("spell", Allow::Spell),
+            ];
+            Action::Allow {
+                player: players(have(b, "player"), &p("player"), false)?,
+                what: choice(have(b, "what"), &p("what"), &WHAT)?,
+                id: int(have(b, "id"), &p("id"), 0, 31)? as u8,
+                allow: boolean(have(b, "allow"), &p("allow"))?,
+            }
+        }
+        "act.terrain" => {
+            names.feature(FEATURE_TERRAIN, at)?;
+            args(b, at, &["location", "remove"], &[])?;
+            const REMOVE: [(&str, Terrain); 3] = [
+                ("trees", Terrain::Trees),
+                ("rocks", Terrain::Rocks),
+                ("walls", Terrain::Walls),
+            ];
+            Action::Terrain {
+                location: location(have(b, "location"), &p("location"), names)?,
+                remove: choice(have(b, "remove"), &p("remove"), &REMOVE)?,
+            }
         }
         k if LATER_ACTIONS.contains(&k) => return fault("unsupported", &p("type")),
         _ => return fault("unknown_block", &p("type")),

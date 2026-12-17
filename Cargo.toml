@@ -1,6 +1,6 @@
 [package]
 name = "w2r-triggers"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
@@ -14,8 +14,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The SDK branch with the draft map-section and step events (ABI 1.11.0).
-w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "87a138c" }
-w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "87a138c" }
+w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "c6b9db6" }
+w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "c6b9db6" }
 
 [lints.clippy]
 # Exports and callbacks are called by the host; the ABI header documents the contract.

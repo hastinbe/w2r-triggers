@@ -10,6 +10,8 @@ struct Fake {
     /// Results in the order given: (player, victory).
     results: Vec<(u8, bool)>,
     units: Vec<Unit>,
+    /// The slot of the unit made for each `UNIT` entry.
+    placed: Vec<Option<u16>>,
     /// How many more units there is room to create.
     room: usize,
     created: Vec<(u8, u8, u8, u8)>,
@@ -19,6 +21,24 @@ struct Fake {
     orders: Vec<(u16, u8, u8, u8, Option<u16>)>,
     /// (player, text, yellow, seconds).
     texts: Vec<(u8, String, bool, u8)>,
+    /// `allies[a][b]`: a treats b as an ally.
+    allies: [[bool; 8]; 8],
+    /// `vision[a][b]`: b sees what a sees.
+    vision: [[bool; 8]; 8],
+    /// (player, left, top, right, bottom).
+    revealed: Vec<(u8, u8, u8, u8, u8)>,
+    /// Kills and razings of each player.
+    kills: [(u32, u32); 8],
+    /// Bits of the spells each player knows.
+    known: [u32; 8],
+    /// (player, table, id, allow).
+    allowed: Vec<(u8, Allow, u8, bool)>,
+    /// What is left in each resource unit, by slot.
+    left: Vec<(u16, u32)>,
+    invincible: Vec<u16>,
+    /// What the countdown display was last told.
+    shown: Option<u32>,
+    cleared: Vec<(Terrain, u8, u8, u8, u8)>,
 }
 
 impl Fake {
@@ -34,12 +54,23 @@ impl Fake {
             seed: 7,
             results: Vec::new(),
             units: Vec::new(),
+            placed: Vec::new(),
             room: usize::MAX,
             created: Vec::new(),
             made: 0,
             removed: Vec::new(),
             orders: Vec::new(),
             texts: Vec::new(),
+            allies: [[false; 8]; 8],
+            vision: [[false; 8]; 8],
+            revealed: Vec::new(),
+            kills: [(0, 0); 8],
+            known: [0; 8],
+            allowed: Vec::new(),
+            left: Vec::new(),
+            invincible: Vec::new(),
+            shown: None,
+            cleared: Vec::new(),
         }
     }
 }
@@ -50,6 +81,11 @@ const PEASANT: u8 = 2;
 const MAGE: u8 = 14;
 const FARM: u8 = 58;
 const HALL: u8 = 74;
+const KNIGHT: u8 = 8;
+/// A gold mine: one tile in the fake game.
+const MINE: u8 = 92;
+/// A dragon: the fake game cannot turn a land unit into one.
+const DRAGON: u8 = 44;
 
 fn unit(slot: u16, kind: u8, owner: u8, x: u8, y: u8) -> Unit {
     Unit {
@@ -64,10 +100,14 @@ fn unit(slot: u16, kind: u8, owner: u8, x: u8, y: u8) -> Unit {
         mana: 0,
         finished: true,
         inside: false,
+        cargo: CARGO_NONE,
     }
 }
 
 impl Game for Fake {
+    fn placed(&self, index: u16) -> Option<u16> {
+        self.placed.get(usize::from(index)).copied().flatten()
+    }
     fn units(&self, each: &mut dyn FnMut(&Unit)) {
         let mut sorted = self.units.clone();
         sorted.sort_by_key(|u| u.slot);
@@ -84,8 +124,13 @@ impl Game for Fake {
             height: side,
             building: side > 1,
             worker: kind == PEASANT,
-            max_hp: if side > 1 { 400 } else { 60 },
+            max_hp: match kind {
+                KNIGHT => 90,
+                _ if side > 1 => 400,
+                _ => 60,
+            },
             mana: kind == MAGE,
+            resource: kind == MINE,
         }
     }
     fn unit(&self, slot: u16) -> Option<Unit> {
@@ -129,6 +174,9 @@ impl Game for Fake {
     fn order(&mut self, slot: u16, order: u8, x: u8, y: u8, target: Option<u16>) {
         self.orders.push((slot, order, x, y, target));
     }
+    fn cast(&mut self, slot: u16, order: u8, x: u8, y: u8, target: Option<u16>) {
+        self.orders.push((slot, order, x, y, target));
+    }
     fn set_hp(&mut self, slot: u16, hp: u16) {
         if let Some(u) = self.units.iter_mut().find(|u| u.slot == slot) {
             u.hp = hp;
@@ -166,6 +214,67 @@ impl Game for Fake {
     }
     fn seed(&self) -> u32 {
         self.seed
+    }
+    fn mem(&self, value: Mem, p: u8) -> u32 {
+        match value {
+            Mem::Kills => self.kills[usize::from(p)].0,
+            Mem::Razings => self.kills[usize::from(p)].1,
+            Mem::Race => u32::from(p & 1),
+            Mem::UnitsAlive => self.units.iter().filter(|u| u.owner == p).count() as u32,
+            _ => 0,
+        }
+    }
+    fn allied(&self, a: u8, b: u8) -> bool {
+        self.allies[usize::from(a)][usize::from(b)]
+    }
+    fn set_allied(&mut self, a: u8, b: u8, allied: bool) {
+        self.allies[usize::from(a)][usize::from(b)] = allied;
+    }
+    fn set_vision(&mut self, a: u8, b: u8, share: bool) {
+        self.vision[usize::from(a)][usize::from(b)] = share;
+    }
+    fn reveal(&mut self, player: u8, left: u8, top: u8, right: u8, bottom: u8) {
+        self.revealed.push((player, left, top, right, bottom));
+    }
+    fn spell_known(&self, player: u8, bit: u8) -> bool {
+        self.known[usize::from(player & 7)] & (1 << bit) != 0
+    }
+    fn spell_cost(&self, order: u8) -> u8 {
+        order
+    }
+    fn set_allowed(&mut self, player: u8, what: Allow, id: u8, allow: bool) {
+        self.allowed.push((player, what, id, allow));
+    }
+    fn transform(&mut self, slot: u16, kind: u8) -> bool {
+        match self.units.iter_mut().find(|u| u.slot == slot) {
+            Some(u) if kind != DRAGON => {
+                u.kind = kind;
+                true
+            }
+            _ => false,
+        }
+    }
+    fn resource_left(&self, slot: u16) -> u32 {
+        self.left.iter().find(|l| l.0 == slot).map_or(0, |l| l.1)
+    }
+    fn set_resource_left(&mut self, slot: u16, amount: u32) {
+        self.left.retain(|l| l.0 != slot);
+        self.left.push((slot, amount));
+    }
+    fn invincible(&self, slot: u16) -> bool {
+        self.invincible.contains(&slot)
+    }
+    fn set_invincible(&mut self, slot: u16, on: bool) {
+        self.invincible.retain(|&s| s != slot);
+        if on {
+            self.invincible.push(slot);
+        }
+    }
+    fn timer(&mut self, ticks: Option<u32>) {
+        self.shown = ticks;
+    }
+    fn clear_terrain(&mut self, what: Terrain, left: u8, top: u8, right: u8, bottom: u8) {
+        self.cleared.push((what, left, top, right, bottom));
     }
 }
 
@@ -1255,4 +1364,372 @@ fn remove_takes_units_out_and_move_puts_men_at_a_place() {
     );
     let left: Vec<(u16, u8, u8)> = g.units.iter().map(|u| (u.slot, u.x, u.y)).collect();
     assert_eq!(left, [(3, 30, 30)], "the building did not move");
+}
+
+/// The test variables with every optional feature this engine runs.
+fn featured(conditions: &str, actions: &str) -> Engine {
+    engine(
+        &format!(r#","requires":["timer","invincible","commandMost"]{VARS}"#),
+        &trigger(r#""P1""#, conditions, actions),
+    )
+}
+
+fn slots(g: &Fake) -> Vec<u16> {
+    let mut slots: Vec<u16> = g.units.iter().map(|u| u.slot).collect();
+    slots.sort_unstable();
+    slots
+}
+
+#[test]
+fn where_filters_narrow_a_selection_before_the_count() {
+    let mut g = Fake::new();
+    g.units = vec![
+        unit(1, PEASANT, 0, 5, 5),
+        unit(2, PEASANT, 0, 6, 5),
+        unit(3, PEASANT, 0, 7, 5),
+        unit(4, FOOTMAN, 0, 8, 5),
+        unit(5, FARM, 0, 20, 20),
+        unit(6, MAGE, 0, 9, 5),
+    ];
+    g.units[0].cargo = CARGO_GOLD;
+    g.units[1].cargo = CARGO_LUMBER;
+    g.units[1].hp = 10;
+    g.units[3].hp = 30;
+    g.units[4].finished = false;
+    g.units[5].mana = 200;
+    let count = |filters: &str| {
+        let mut e = scripted(&format!(
+            r#"{{"type":"act.var.copy","var":"wave","from":{{"count":{{"unit":"any","player":"Current","where":{filters}}}}}}}"#
+        ));
+        e.on_step(&mut g.clone(), 1);
+        e.var("wave", 0).unwrap()
+    };
+    assert_eq!(count("[]"), 6);
+    assert_eq!(count(r#"[{"carrying":"gold"}]"#), 1);
+    assert_eq!(count(r#"[{"carrying":"any"}]"#), 2);
+    assert_eq!(count(r#"[{"carrying":"none"}]"#), 4);
+    assert_eq!(count(r#"[{"finished":false}]"#), 1);
+    assert_eq!(count(r#"[{"type":"workers"},{"hp":"atLeast","n":40}]"#), 2);
+    // 30 of 60 is 50 percent; 10 of 60 is 16.
+    assert_eq!(count(r#"[{"hp":"atMost","n":50,"percent":true}]"#), 3);
+    assert_eq!(count(r#"[{"mana":"atLeast","n":{"var":"wave"}}]"#), 1);
+    // The count comes after the filters: the first two that pass, not two of the first two.
+    let mut e = scripted(
+        r#"{"type":"act.kill","units":{"count":2,"unit":"any","player":"Current","where":[{"carrying":"none"}]}}"#,
+    );
+    e.on_step(&mut g, 1);
+    assert_eq!(slots(&g), [1, 2, 5, 6]);
+}
+
+impl Clone for Fake {
+    fn clone(&self) -> Self {
+        let mut copy = Fake::new();
+        copy.units = self.units.clone();
+        copy
+    }
+}
+
+#[test]
+fn the_countdown_runs_a_cycle_when_it_ends() {
+    let mut g = Fake::new();
+    let mut e = engine(
+        r#","requires":["timer"],"cycleTicks":100"#,
+        &format!(
+            "{},{}",
+            trigger(
+                r#""P1""#,
+                ALWAYS,
+                r#"{"type":"act.timer","mod":"set","n":30},{"type":"act.timer","mod":"add","n":5},
+                   {"type":"act.timer","mod":"subtract","n":15}"#
+            ),
+            trigger(
+                r#""P1""#,
+                r#"{"type":"cond.elapsed","cmp":"atLeast","n":2},{"type":"cond.timer","cmp":"exactly","n":0}"#,
+                &gold("Current", "add", 7)
+            )
+        ),
+    );
+    e.on_step(&mut g, 1);
+    assert_eq!((e.timer(), g.shown), (20, Some(20)));
+    for _ in 0..19 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!((e.timer(), g.shown, g.stores[0][GOLD]), (1, Some(1), 1000));
+    // It reaches 0 long before the next cycle is due: that step runs one (RUN-08).
+    e.on_step(&mut g, 1);
+    assert_eq!((e.timer(), g.shown, g.stores[0][GOLD]), (0, None, 1007));
+    // Paused, it stays, and is still shown.
+    let mut e = engine(
+        r#","requires":["timer"]"#,
+        &trigger(
+            r#""P1""#,
+            ALWAYS,
+            r#"{"type":"act.timer","mod":"set","n":9},{"type":"act.timer.pause"},{"type":"act.wait","n":5},
+               {"type":"act.timer.resume"}"#,
+        ),
+    );
+    for _ in 0..5 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!((e.timer(), g.shown), (9, Some(9)));
+    e.on_step(&mut g, 1);
+    e.on_step(&mut g, 1);
+    assert_eq!(
+        e.timer(),
+        8,
+        "resumed on the sixth step; the seventh counts"
+    );
+    // Subtracting more than is left stops it.
+    let mut e = engine(
+        r#","requires":["timer"]"#,
+        &trigger(
+            r#""P1""#,
+            ALWAYS,
+            r#"{"type":"act.timer","mod":"set","n":9},{"type":"act.timer","mod":"subtract","n":50}"#,
+        ),
+    );
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!((e.timer(), g.shown), (0, None));
+}
+
+#[test]
+fn alliances_decide_the_groups_and_the_conditions_on_them() {
+    let mut g = Fake::new();
+    g.here[3] = true;
+    // Player 1 allies with the computers (3 and 4 here), both ways; then drops player 4 one way.
+    let mut e = scripted(
+        r#"{"type":"act.alliance","player":"Current","with":"Computers","do":"ally"},
+           {"type":"act.alliance","player":"Current","with":"P4","do":"enemy","mutual":false},
+           {"type":"act.vision","player":"Current","with":"Allies","do":"share","mutual":false},
+           {"type":"act.var","var":"score","player":"Allies","mod":"set","n":1},
+           {"type":"act.var","var":"score","player":"Foes","mod":"set","n":2}"#,
+    );
+    e.on_step(&mut g, 1);
+    assert!(g.allies[0][2] && g.allies[2][0] && g.allies[3][0]);
+    assert!(!g.allies[0][3] && !g.allies[0][1]);
+    assert!(g.vision[0][2] && !g.vision[2][0] && !g.vision[0][3]);
+    let scores: Vec<i64> = (0..4).map(|p| e.var("score", p).unwrap()).collect();
+    assert_eq!(
+        scores,
+        [0, 2, 1, 2],
+        "player 3 is an ally; 2 and 4 are foes"
+    );
+    let holds = |g: &Fake, conditions: &str| {
+        let mut e = featured(conditions, &gold("Current", "set", 1));
+        let mut g2 = Fake::new();
+        g2.here = g.here;
+        g2.allies = g.allies;
+        g2.kills = g.kills;
+        g2.units = g.units.clone();
+        e.on_step(&mut g2, 1);
+        g2.stores[0][GOLD] == 1
+    };
+    assert!(holds(
+        &g,
+        r#"{"type":"cond.opponents","player":"Current","cmp":"exactly","n":2}"#
+    ));
+    // Player 4 still treats player 1 as an ally, so it has two opponents as well.
+    assert!(holds(
+        &g,
+        r#"{"type":"cond.opponents","player":"P4","cmp":"exactly","n":2}"#
+    ));
+    assert!(holds(
+        &g,
+        r#"{"type":"cond.allied","player":"P1","with":"P3","mutual":true}"#
+    ));
+    assert!(holds(
+        &g,
+        r#"{"type":"cond.allied","player":"P4","with":"P1"}"#
+    ));
+    assert!(!holds(
+        &g,
+        r#"{"type":"cond.allied","player":"P4","with":"P1","mutual":true}"#
+    ));
+    assert!(!holds(
+        &g,
+        r#"{"type":"cond.allied","player":"P1","with":"Computers"}"#
+    ));
+    // Kills are summed over the players named.
+    g.kills[1] = (3, 1);
+    g.kills[3] = (2, 0);
+    assert!(holds(
+        &g,
+        r#"{"type":"cond.kills","player":"Foes","cmp":"exactly","n":6,"of":"both"}"#
+    ));
+    assert!(holds(
+        &g,
+        r#"{"type":"cond.kills","player":"P2","cmp":"exactly","n":1,"of":"buildings"}"#
+    ));
+    assert!(holds(
+        &g,
+        r#"{"type":"cond.kills","player":"All","cmp":"exactly","n":5,"of":"units"}"#
+    ));
+    // The most: more than each other player in the game; a tie is not the most.
+    g.units = vec![
+        unit(1, FOOTMAN, 0, 11, 11),
+        unit(2, FOOTMAN, 0, 12, 11),
+        unit(3, FOOTMAN, 1, 12, 12),
+        unit(4, FOOTMAN, 1, 50, 50),
+    ];
+    let most = r#"{"type":"cond.commandMost","unit":"men","location":1}"#;
+    assert!(holds(&g, most));
+    assert!(!holds(&g, r#"{"type":"cond.commandMost","unit":"men"}"#));
+    g.units[1].finished = false;
+    assert!(!holds(&g, most), "one finished each at the gate");
+}
+
+#[test]
+fn memory_values_are_read_and_the_stores_written() {
+    let mut g = Fake::new();
+    g.kills[2] = (4, 9);
+    g.units = vec![unit(1, FOOTMAN, 1, 5, 5), unit(2, FOOTMAN, 1, 6, 5)];
+    let mut e = engine(
+        VARS,
+        &trigger(
+            r#""P1""#,
+            r#"{"type":"cond.mem","value":"unitsAlive","player":"P2","cmp":"exactly","n":2},
+               {"type":"cond.mem","value":"gold","cmp":"atLeast","n":1000},
+               {"type":"cond.mem","value":"race","player":"P2","cmp":"exactly","n":1}"#,
+            r#"{"type":"act.var.copy","var":"wave","from":{"mem":"razings","player":"P3"}},
+               {"type":"act.var.copy","var":"score","from":{"mem":"lumber"}},
+               {"type":"act.mem","value":"gold","mod":"subtract","n":5000},
+               {"type":"act.mem","value":"oil","player":"Humans","mod":"add","n":{"var":"wave"}}"#,
+        ),
+    );
+    e.on_step(&mut g, 1);
+    assert_eq!((e.var("wave", 0), e.var("score", 0)), (Some(9), Some(500)));
+    assert_eq!(g.stores[0], [0, 500, 9]);
+    assert_eq!(g.stores[1], [1000, 500, 9]);
+}
+
+#[test]
+fn a_cast_needs_the_research_unless_it_is_free() {
+    let mut g = Fake::new();
+    g.units = vec![
+        unit(1, MAGE, 0, 5, 5),
+        unit(2, FOOTMAN, 0, 9, 9),
+        unit(3, FOOTMAN, 1, 30, 30),
+    ];
+    g.units[0].mana = 240;
+    let setup = r#"{"type":"act.uvar.set","var":"Hero","pick":"first","units":{"unit":14,"player":"Current"}},
+                   {"type":"act.uvar.set","var":"Scout","pick":"first","units":{"unit":0,"player":"Current"}}"#;
+    let lust = r#"{"type":"act.cast","caster":"Hero","spell":"bloodlust","target":"Scout"}"#;
+    // Not researched: nothing.
+    let mut e = scripted(&format!("{setup},{lust}"));
+    e.on_step(&mut g, 1);
+    assert!(g.orders.is_empty());
+    // Researched (Bloodlust is bit 11): the order goes to the caster, at the target.
+    g.known[0] = 1 << 11;
+    let mut e = scripted(&format!(
+        r#"{setup},{lust},
+           {{"type":"act.cast","caster":"Hero","spell":"blizzard","location":2}},
+           {{"type":"act.cast","caster":"Hero","spell":"blizzard","location":2,"free":true}},
+           {{"type":"act.cast","caster":"Hero","spell":"raiseDead","free":true}},
+           {{"type":"act.cast","caster":"Scout","spell":"haste","target":"Hero","free":true}},
+           {{"type":"act.uvar.clear","var":"Scout"}},{lust}"#
+    ));
+    e.on_step(&mut g, 1);
+    assert_eq!(
+        g.orders,
+        [
+            (1, 49, 9, 9, Some(2)),
+            // Blizzard is not researched, so only the free one is cast: at the far place.
+            (1, 47, 61, 61, None),
+            // A spell with no target is cast where the caster stands.
+            (1, 50, 5, 5, None),
+            // A unit with no mana gets the order too; the game drops it.
+            (2, 53, 5, 5, Some(1)),
+        ],
+        "and nothing for an empty target"
+    );
+    // Free: the caster is given what the casts cost (the fake game's cost is the order id),
+    // up to a full 255.
+    assert_eq!(g.units[0].mana, 255);
+    assert_eq!(g.units[1].mana, 0, "a unit with no mana gets none");
+}
+
+#[test]
+fn invincible_mine_transform_reveal_and_allow() {
+    let mut g = Fake::new();
+    g.units = vec![
+        unit(1, FOOTMAN, 0, 5, 5),
+        unit(2, FOOTMAN, 0, 6, 5),
+        unit(3, MINE, NEUTRAL, 40, 40),
+        unit(4, FARM, 0, 20, 20),
+    ];
+    g.units[0].hp = 30;
+    g.left = vec![(3, 40_000), (4, 77)];
+    g.invincible = vec![2];
+    let mut e = featured(
+        ALWAYS,
+        r#"{"type":"act.invincible","units":{"unit":0,"player":"Current"},"do":"toggle"},
+           {"type":"act.invincible","units":{"unit":58,"player":"Current"},"do":"on"},
+           {"type":"act.invincible","units":{"unit":58,"player":"Current"},"do":"on"},
+           {"type":"act.mine","units":{"unit":"any","player":"Neutral"},"mod":"subtract","n":15000},
+           {"type":"act.mine","units":{"unit":"any","player":"Current"},"mod":"set","n":5},
+           {"type":"act.transform","units":{"unit":0,"player":"Current"},"to":8},
+           {"type":"act.transform","units":{"unit":58,"player":"Current"},"to":44},
+           {"type":"act.reveal","players":"Humans","location":2},
+           {"type":"act.reveal","players":"P3","location":0},
+           {"type":"act.allow","player":"Humans","what":"upgrade","id":3,"allow":false},
+           {"type":"act.allow","player":"P3","what":"spell","id":11,"allow":true}"#,
+    );
+    e.on_step(&mut g, 1);
+    assert_eq!(
+        g.invincible,
+        [1, 4],
+        "one toggled on, one off, the farm on once"
+    );
+    // Only a unit that holds a resource is changed.
+    assert_eq!(g.left, [(4, 77), (3, 25_000)]);
+    // A knight has 90 hit points to a footman's 60: 30 becomes 45, 40 becomes 60.
+    let men: Vec<(u8, u16)> = g.units[..2].iter().map(|u| (u.kind, u.hp)).collect();
+    assert_eq!(men, [(KNIGHT, 45), (KNIGHT, 60)]);
+    assert_eq!(
+        g.units[3].kind, FARM,
+        "what the game cannot do leaves the unit"
+    );
+    assert_eq!(
+        g.revealed,
+        [(0, 60, 60, 62, 62), (1, 60, 60, 62, 62), (2, 0, 0, 96, 96)]
+    );
+    assert_eq!(
+        g.allowed,
+        [
+            (0, Allow::Upgrade, 3, false),
+            (1, Allow::Upgrade, 3, false),
+            (2, Allow::Spell, 11, true)
+        ]
+    );
+    // A location moved off the map reveals only what is left of it on the map; none, nothing.
+    let mut g = Fake::new();
+    g.units = vec![unit(1, PEASANT, 0, 0, 95), unit(2, FOOTMAN, 0, 95, 0)];
+    let mut e = scripted(
+        r#"{"type":"act.location","location":1,"to":{"unit":2,"player":"Current"}},
+           {"type":"act.reveal","players":"Current","location":1}"#,
+    );
+    e.on_step(&mut g, 1);
+    assert_eq!(g.revealed, [(0, 0, 93, 2, 96)]);
+}
+
+#[test]
+fn a_placed_unit_is_in_its_variable_from_the_start() {
+    let mut g = Fake::new();
+    g.units = vec![unit(4, FOOTMAN, 0, 5, 5), unit(9, KNIGHT, 1, 9, 9)];
+    // Entry 0 made no unit (a start location), entry 1 the knight, entry 2 a unit since dead.
+    g.placed = vec![None, Some(9), Some(77)];
+    let mut e = engine(
+        r#","unitVars":[{"name":"Boss","placed":1},{"name":"None","placed":0},
+                        {"name":"Gone","placed":2},{"name":"Far","placed":40}]"#,
+        r#"{"players":["P1"],
+            "conditions":[{"type":"cond.unit.alive","unit":"Boss","alive":true},
+                          {"type":"cond.unit.owner","unit":"Boss","player":"P2"},
+                          {"type":"cond.unit.alive","unit":"None","alive":false},
+                          {"type":"cond.unit.alive","unit":"Gone","alive":false},
+                          {"type":"cond.unit.alive","unit":"Far","alive":false}],
+            "actions":[{"type":"act.kill","units":{"var":"Boss"}}]}"#,
+    );
+    e.on_step(&mut g, 1);
+    assert_eq!(g.units.iter().map(|u| u.slot).collect::<Vec<_>>(), [4]);
 }

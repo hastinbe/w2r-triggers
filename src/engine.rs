@@ -5,8 +5,9 @@
 //! game state it asks for, and the order is fixed (players 0 to 7, then document order).
 
 use crate::doc::{
-    Action, Condition, Document, Field, From, MAX_TEXT, Mod, NEUTRAL, Num, Order, Pick, Players,
-    Resource, SwitchDo, TextPart, UnitFilter, UnitRef, Units, Var, VarRef, VarTarget, Who,
+    Action, Aim, Allow, Cargo, Condition, Document, Field, From, KillsOf, MAX_TEXT, Mem, Mod,
+    NEUTRAL, Num, Order, Pick, Players, Resource, SwitchDo, Terrain, TextPart, Toggle, UnitFilter,
+    UnitRef, Units, Var, VarRef, VarTarget, Where, Who,
 };
 
 /// The three stored resources, in the order [`Game::resource`] numbers them.
@@ -36,7 +37,18 @@ pub struct Unit {
     pub finished: bool,
     /// Inside a transport or a building.
     pub inside: bool,
+    /// What it carries: one of the `CARGO_` values.
+    pub cargo: u8,
 }
+
+/// [`Unit::cargo`].
+pub const CARGO_NONE: u8 = 0;
+pub const CARGO_GOLD: u8 = 1;
+pub const CARGO_LUMBER: u8 = 2;
+pub const CARGO_OIL: u8 = 3;
+
+/// The countdown's largest value: a `Ticks`.
+const TICKS_MAX: i64 = (1 << 31) - 1;
 
 /// What the engine needs to know of a unit type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,10 +61,15 @@ pub struct UnitKind {
     pub max_hp: u16,
     /// Units of the type have mana.
     pub mana: bool,
+    /// It holds gold or oil: a gold mine, an oil patch, an oil platform.
+    pub resource: bool,
 }
 
 /// What the engine needs from the game. Players are 0 to 7.
 pub trait Game {
+    /// UV-03: the slot of the unit the game made for the map's `UNIT` entry with this index, if
+    /// it made one. Asked at the first step only.
+    fn placed(&self, index: u16) -> Option<u16>;
     /// Calls `each` for every living unit, in unit-array order (DET-02).
     fn units(&self, each: &mut dyn FnMut(&Unit));
     /// The living unit in the slot.
@@ -72,6 +89,9 @@ pub trait Game {
     fn give(&mut self, slot: u16, owner: u8);
     /// Gives the unit a game order toward a tile, or toward the unit in slot `target`.
     fn order(&mut self, slot: u16, order: u8, x: u8, y: u8, target: Option<u16>);
+    /// Has the unit cast the spell with this order id at a tile, or at the unit in slot
+    /// `target`, as a player's order would. The game takes the mana when the spell goes off.
+    fn cast(&mut self, slot: u16, order: u8, x: u8, y: u8, target: Option<u16>);
     fn set_hp(&mut self, slot: u16, hp: u16);
     fn set_mana(&mut self, slot: u16, mana: u8);
     /// Shows a text on the message line of the machine whose local player is `player`, and
@@ -91,6 +111,38 @@ pub trait Game {
     fn set_result(&mut self, player: u8, victory: bool);
     /// The game's synced random seed, read once at the start (DET-03).
     fn seed(&self) -> u32;
+    /// A named game value of a player (spec §9.4), other than the three stores.
+    fn mem(&self, value: Mem, player: u8) -> u32;
+    /// `a` treats `b` as an ally in the game's alliance table.
+    fn allied(&self, a: u8, b: u8) -> bool;
+    fn set_allied(&mut self, a: u8, b: u8, allied: bool);
+    /// Whether `b` sees what `a` sees.
+    fn set_vision(&mut self, a: u8, b: u8, share: bool);
+    /// Shows the tiles `left..right`, `top..bottom` to the player: explored, and seen this
+    /// moment.
+    fn reveal(&mut self, player: u8, left: u8, top: u8, right: u8, bottom: u8);
+    /// The player has the spell researched; `bit` is [`crate::doc::Spell::bit`].
+    fn spell_known(&self, player: u8, bit: u8) -> bool;
+    /// What the spell with this order id costs in mana.
+    fn spell_cost(&self, order: u8) -> u8;
+    /// Whether the player may build the unit, research the upgrade or learn the spell with this
+    /// bit in the game's table. A spell that is allowed is also made known.
+    fn set_allowed(&mut self, player: u8, what: Allow, id: u8, allow: bool);
+    /// Changes the unit's type with the game's own routine. False when the game cannot turn this
+    /// unit into that type; the unit is then as it was.
+    fn transform(&mut self, slot: u16, kind: u8) -> bool;
+    /// The gold or oil left in a mine, an oil patch or a platform.
+    fn resource_left(&self, slot: u16) -> u32;
+    /// The game counts in loads of 100, so the amount is rounded down to one; with less than a
+    /// load left the unit is used up, as when a worker takes the last load.
+    fn set_resource_left(&mut self, slot: u16, amount: u32);
+    fn invincible(&self, slot: u16) -> bool;
+    /// An invincible unit takes no damage. It ends when the unit dies or is removed.
+    fn set_invincible(&mut self, slot: u16, on: bool);
+    /// Shows the countdown (LDR-07), or hides it with `None`. It changes no game state.
+    fn timer(&mut self, ticks: Option<u32>);
+    /// Clears the trees, rocks or walls in the tiles `left..right`, `top..bottom`.
+    fn clear_terrain(&mut self, what: Terrain, left: u8, top: u8, right: u8, bottom: u8);
 }
 
 /// A location as the match has it: `act.location` can move one off the map (LOC-03).
@@ -131,6 +183,9 @@ pub struct Engine {
     /// By the variable's place in the document; a global one uses entry 0.
     vars: Vec<[u32; 8]>,
     unit_vars: Vec<[Held; 8]>,
+    /// The countdown, in ticks: it runs while it is above 0 and not paused (VAR-05).
+    timer: u32,
+    timer_paused: bool,
     rng: u32,
     finished: [bool; 8],
     /// What this cycle's actions decided for each player: `Some(true)` is a victory.
@@ -169,6 +224,8 @@ impl Engine {
             elapsed: 0,
             cycle_in: 0,
             switches: [false; 256],
+            timer: 0,
+            timer_paused: false,
             rng: 0,
             finished: [false; 8],
             results: [None; 8],
@@ -199,6 +256,16 @@ impl Engine {
         self.switches[usize::from(id) - 1]
     }
 
+    /// The countdown, in ticks.
+    pub fn timer(&self) -> u32 {
+        self.timer
+    }
+
+    /// The optional features the document asks for, as `FEATURE_` bits.
+    pub fn features(&self) -> u8 {
+        self.doc.features
+    }
+
     /// A variable's value by name: `player`'s for a per-player one. For tests and the log.
     pub fn var(&self, name: &str, player: u8) -> Option<i64> {
         let index = self.doc.vars.iter().position(|v| v.name == name)?;
@@ -219,6 +286,15 @@ impl Engine {
             0 => 0x9E37_79B9,
             seed => seed,
         };
+        for (index, var) in self.doc.unit_vars.iter().enumerate() {
+            if let Some(unit) = var
+                .placed
+                .and_then(|entry| game.placed(entry))
+                .and_then(|slot| game.unit(slot))
+            {
+                self.unit_vars[index][0] = Some((unit.slot, unit.serial));
+            }
+        }
         for (index, trigger) in self.doc.triggers.iter().enumerate() {
             for p in 0..8u8 {
                 if trigger.owners & (1 << p) != 0 && game.in_game(p) {
@@ -268,10 +344,21 @@ impl Engine {
                 due |= *wait == 0;
             }
         }
+        let shown = self.timer > 0;
+        if self.timer > 0 && !self.timer_paused {
+            self.timer = self.timer.saturating_sub(ticks);
+            due |= self.timer == 0;
+        }
         self.cycle_in -= i64::from(ticks);
         if self.cycle_in <= 0 || due {
             self.run_cycle(game);
             self.cycle_in = i64::from(self.doc.cycle_ticks);
+        }
+        // Shown while it is above 0, paused or not (VAR-05).
+        if self.timer > 0 {
+            game.timer(Some(self.timer));
+        } else if shown {
+            game.timer(None);
         }
     }
 
@@ -359,6 +446,12 @@ impl Engine {
                 .collect(),
             Players::Computers => (0..8)
                 .filter(|&p| self.in_game(game, p) && !game.is_human(p))
+                .collect(),
+            Players::Allies => (0..8)
+                .filter(|&p| p != current && self.in_game(game, p) && game.allied(current, p))
+                .collect(),
+            Players::Foes => (0..8)
+                .filter(|&p| p != current && self.in_game(game, p) && !game.allied(current, p))
                 .collect(),
             Players::Neutral => vec![NEUTRAL],
         }
@@ -475,6 +568,59 @@ impl Engine {
         found
     }
 
+    /// UNI-04: one `where` filter.
+    fn passes(&self, game: &dyn Game, current: u8, unit: &Unit, filter: Where) -> bool {
+        match filter {
+            Where::Hp { cmp, n, percent } => {
+                let have = if percent {
+                    Self::hp_percent(game, unit)
+                } else {
+                    i64::from(unit.hp)
+                };
+                cmp.holds(have, self.value(current, n))
+            }
+            Where::Mana { cmp, n } => cmp.holds(Self::mana(game, unit), self.value(current, n)),
+            Where::Finished(finished) => unit.finished == finished,
+            Where::Carrying(cargo) => match cargo {
+                Cargo::Gold => unit.cargo == CARGO_GOLD,
+                Cargo::Lumber => unit.cargo == CARGO_LUMBER,
+                Cargo::Any => unit.cargo != CARGO_NONE,
+                Cargo::None => unit.cargo == CARGO_NONE,
+            },
+            Where::Type(kind) => Self::fits(game, unit, kind),
+        }
+    }
+
+    /// A memory value of a player (spec §9.4).
+    fn mem(game: &dyn Game, value: Mem, player: u8) -> u32 {
+        match value {
+            Mem::Gold => game.resource(player, GOLD),
+            Mem::Lumber => game.resource(player, LUMBER),
+            Mem::Oil => game.resource(player, OIL),
+            other => game.mem(other, player),
+        }
+    }
+
+    /// The finished units of one player that match the filter, in the location.
+    fn commands(&self, game: &dyn Game, player: u8, unit: UnitFilter, location: u8) -> usize {
+        self.matching(game, &[player], unit, location)
+            .iter()
+            .filter(|unit| unit.finished)
+            .count()
+    }
+
+    /// A location's tiles that are on the map: `left..right`, `top..bottom`. Anywhere is the map.
+    fn tiles(&self, game: &dyn Game, location: u8) -> Option<(u8, u8, u8, u8)> {
+        let side = i32::from(game.map_side());
+        let (left, top, right, bottom) = match self.locations[usize::from(location)] {
+            Some(l) => (l.left, l.top, l.right, l.bottom),
+            None => (0, 0, side, side),
+        };
+        let (left, top) = (left.clamp(0, side), top.clamp(0, side));
+        let (right, bottom) = (right.clamp(0, side), bottom.clamp(0, side));
+        (left < right && top < bottom).then_some((left as u8, top as u8, right as u8, bottom as u8))
+    }
+
     /// A selection for an action (UNI-01, UNI-02): finished or not, the first `count`. A unit
     /// inside a transport or a building is left out, anywhere included.
     fn selection(&self, game: &dyn Game, current: u8, units: Units) -> Vec<Unit> {
@@ -489,10 +635,18 @@ impl Engine {
                 unit,
                 player,
                 location,
+                filters,
             } => {
                 let owners = self.players(game, current, player);
                 let mut found = self.matching(game, &owners, unit, location);
                 found.retain(|unit| !unit.inside);
+                // UNI-04: every filter, in order, before the count.
+                if let Some(list) = usize::from(filters)
+                    .checked_sub(1)
+                    .and_then(|i| self.doc.filters.get(i))
+                {
+                    found.retain(|u| list.iter().all(|&f| self.passes(game, current, u, f)));
+                }
                 let count = self.value(current, count).clamp(0, 255) as usize;
                 if count != 0 {
                     found.truncate(count);
@@ -611,6 +765,56 @@ impl Engine {
                 (Some(a), Some(b)) => a.slot == b.slot,
                 _ => false,
             },
+            Condition::Timer { cmp, n } => cmp.holds(i64::from(self.timer), self.value(current, n)),
+            Condition::CommandMost { unit, location } => {
+                let mine = self.commands(game, current, unit, location);
+                (0..8)
+                    .filter(|&q| q != current && self.in_game(game, q))
+                    .all(|q| self.commands(game, q, unit, location) < mine)
+            }
+            Condition::Kills { player, cmp, n, of } => {
+                let total: i64 = self
+                    .players(game, current, player)
+                    .iter()
+                    .map(|&p| {
+                        let units = i64::from(game.mem(Mem::Kills, p));
+                        let buildings = i64::from(game.mem(Mem::Razings, p));
+                        match of {
+                            KillsOf::Units => units,
+                            KillsOf::Buildings => buildings,
+                            KillsOf::Both => units + buildings,
+                        }
+                    })
+                    .sum();
+                cmp.holds(total, self.value(current, n))
+            }
+            Condition::Opponents { player, cmp, n } => {
+                let player = Self::one(current, player);
+                let count = (0..8)
+                    .filter(|&q| q != player && self.in_game(game, q) && !game.allied(player, q))
+                    .count();
+                cmp.holds(count as i64, self.value(current, n))
+            }
+            Condition::Mem {
+                value,
+                player,
+                cmp,
+                n,
+            } => {
+                let have = Self::mem(game, value, Self::one(current, player));
+                cmp.holds(i64::from(have), self.value(current, n))
+            }
+            Condition::Allied {
+                player,
+                with,
+                mutual,
+            } => {
+                let player = Self::one(current, player);
+                self.players(game, current, with)
+                    .iter()
+                    .filter(|&&q| q != player)
+                    .all(|&q| game.allied(player, q) && (!mutual || game.allied(q, player)))
+            }
         }
     }
 
@@ -723,6 +927,11 @@ impl Engine {
                     }
                     From::Count(units) => Some(self.selection(game, current, units).len() as i64),
                     // UV-04: an empty variable leaves the target as it was.
+                    From::Mem(value, player) => Some(i64::from(Self::mem(
+                        game,
+                        value,
+                        Self::one(current, player),
+                    ))),
                     From::Unit(unit, field) => {
                         self.unit_of(game, current, unit).map(|u| match field {
                             Field::Hp => i64::from(u.hp),
@@ -913,6 +1122,165 @@ impl Engine {
                 self.hold(current, var, unit);
             }
             Action::UvarClear { var } => self.hold(current, var, None),
+            Action::Timer { modify, n } => {
+                let n = self.value(current, n).clamp(0, TICKS_MAX);
+                let timer = match modify {
+                    Mod::Add => i64::from(self.timer) + n,
+                    Mod::Subtract => i64::from(self.timer) - n,
+                    _ => n,
+                };
+                // A result of 0 stops it (VAR-05).
+                self.timer = timer.clamp(0, TICKS_MAX) as u32;
+            }
+            Action::TimerPause(paused) => self.timer_paused = paused,
+            Action::Cast {
+                caster,
+                spell,
+                aim,
+                free,
+            } => {
+                let Some(unit) = self.unit_of(game, current, caster).filter(|u| !u.inside) else {
+                    return Flow::Next;
+                };
+                // Nothing without the research, unless it is free.
+                if !free && !game.spell_known(unit.owner, spell.bit) {
+                    return Flow::Next;
+                }
+                let (x, y, target) = match aim {
+                    Aim::Unit(t) => match self.unit_of(game, current, t).filter(|u| !u.inside) {
+                        Some(t) => (t.x, t.y, Some(t.slot)),
+                        None => return Flow::Next,
+                    },
+                    Aim::Location(l) => {
+                        let (x, y) = self.center_tile(game, l);
+                        (x, y, None)
+                    }
+                    Aim::Caster => (unit.x, unit.y, None),
+                };
+                // Free: the caster is given the mana the cast will take.
+                if free && game.unit_kind(unit.kind).mana {
+                    let mana = u16::from(unit.mana) + u16::from(game.spell_cost(spell.order));
+                    game.set_mana(unit.slot, mana.min(255) as u8);
+                }
+                game.cast(unit.slot, spell.order, x, y, target);
+            }
+            Action::Invincible { units, what } => {
+                for unit in self.selection(game, current, units) {
+                    let on = match what {
+                        Toggle::On => true,
+                        Toggle::Off => false,
+                        Toggle::Toggle => !game.invincible(unit.slot),
+                    };
+                    game.set_invincible(unit.slot, on);
+                }
+            }
+            Action::Mine { units, modify, n } => {
+                let n = self.amount(current, n);
+                for unit in self.selection(game, current, units) {
+                    if !game.unit_kind(unit.kind).resource {
+                        continue;
+                    }
+                    let left = game.resource_left(unit.slot);
+                    let new = match modify {
+                        Mod::Add => left.saturating_add(n),
+                        Mod::Subtract => left.saturating_sub(n),
+                        _ => n,
+                    };
+                    game.set_resource_left(unit.slot, new);
+                }
+            }
+            Action::Mem {
+                value,
+                player,
+                modify,
+                n,
+            } => {
+                let which = match value {
+                    Mem::Gold => GOLD,
+                    Mem::Lumber => LUMBER,
+                    Mem::Oil => OIL,
+                    // The parser lets only the writable ones through.
+                    _ => return Flow::Next,
+                };
+                let n = self.amount(current, n);
+                for p in self.players(game, current, player) {
+                    let value = game.resource(p, which);
+                    let new = match modify {
+                        Mod::Add => value.saturating_add(n),
+                        Mod::Subtract => value.saturating_sub(n),
+                        _ => n,
+                    };
+                    game.set_resource(p, which, new);
+                }
+            }
+            Action::Transform { units, to } => {
+                for unit in self.selection(game, current, units) {
+                    if unit.kind == to {
+                        continue;
+                    }
+                    let old_max = u32::from(game.unit_kind(unit.kind).max_hp.max(1));
+                    if game.transform(unit.slot, to) {
+                        // The same share of the new type's hit points, and at least 1.
+                        let max = u32::from(game.unit_kind(to).max_hp.max(1));
+                        let hp = (u32::from(unit.hp) * max / old_max).clamp(1, max);
+                        game.set_hp(unit.slot, hp as u16);
+                    }
+                }
+            }
+            Action::Alliance {
+                player,
+                with,
+                ally,
+                mutual,
+            } => {
+                let with = self.players(game, current, with);
+                for a in self.players(game, current, player) {
+                    for &b in with.iter().filter(|&&b| b != a) {
+                        game.set_allied(a, b, ally);
+                        if mutual {
+                            game.set_allied(b, a, ally);
+                        }
+                    }
+                }
+            }
+            Action::Vision {
+                player,
+                with,
+                share,
+                mutual,
+            } => {
+                let with = self.players(game, current, with);
+                for a in self.players(game, current, player) {
+                    for &b in with.iter().filter(|&&b| b != a) {
+                        game.set_vision(a, b, share);
+                        if mutual {
+                            game.set_vision(b, a, share);
+                        }
+                    }
+                }
+            }
+            Action::Reveal { players, location } => {
+                if let Some((left, top, right, bottom)) = self.tiles(game, location) {
+                    for p in self.players(game, current, players) {
+                        game.reveal(p, left, top, right, bottom);
+                    }
+                }
+            }
+            Action::Allow {
+                player,
+                what,
+                id,
+                allow,
+            } => {
+                for p in self.players(game, current, player) {
+                    game.set_allowed(p, what, id, allow);
+                }
+            }
+            Action::Terrain { location, remove } => {
+                if let Some((left, top, right, bottom)) = self.tiles(game, location) {
+                    game.clear_terrain(remove, left, top, right, bottom);
+                }
+            }
         }
         Flow::Next
     }

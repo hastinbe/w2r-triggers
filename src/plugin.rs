@@ -19,17 +19,23 @@
 //! - **Campaign progress**: the game's win routines mark a campaign mission as finished whatever map
 //!   was played. While a trigger map is up, that call (`GlobalSaveRecordMission`) is swallowed.
 //!
+//! - **Invincible units**: while a document that asks for the feature is up, the game's
+//!   `ApplyDamage` is hooked, and damage to a unit the engine has marked is dropped.
+//!
 //! Game values are found by symbol name (LDR-04); this file holds no addresses. All of it runs on
 //! the game's main thread.
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use w2r_abi::*;
 
-use crate::doc;
-use crate::engine::{Engine, Game, Unit, UnitKind};
+use crate::doc::{self, Allow, Mem, Terrain};
+use crate::engine::{
+    CARGO_GOLD, CARGO_LUMBER, CARGO_NONE, CARGO_OIL, Engine, Game, Unit, UnitKind,
+};
 
 static HOST: AtomicPtr<W2rHost> = AtomicPtr::new(core::ptr::null_mut());
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -42,6 +48,25 @@ static GAME_RULES: AtomicUsize = AtomicUsize::new(0);
 /// The game's `GlobalSaveRecordMission`, to call when no trigger map is up, and the hook's handle.
 static RECORD_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static RECORD_HOOK: AtomicU32 = AtomicU32::new(0);
+
+/// The game's `ApplyDamage`, the hook's handle (0: not hooked) and the symbol to hook.
+static DAMAGE_ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static DAMAGE_HOOK: AtomicU32 = AtomicU32::new(0);
+static DAMAGE_SYMBOL: AtomicU32 = AtomicU32::new(0);
+/// The invincible units, as (slot, serial), and how many there are, for the hook's quick way out.
+static INVINCIBLE: Mutex<Vec<(u16, u32)>> = Mutex::new(Vec::new());
+static INVINCIBLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// The countdown as it is on the screen, and the game's pace: when it was last measured, the step
+/// then, and the steps a second found.
+static TIMER_TEXT: Mutex<String> = Mutex::new(String::new());
+static PACE: Mutex<Option<(Instant, u32, f32)>> = Mutex::new(None);
+/// Steps a second until the pace has been measured: the game's default speed.
+const DEFAULT_PACE: f32 = 75.0;
+/// The HUD line the countdown is shown on.
+const TIMER_KEY: &str = "countdown";
+
+/// The map's `UNIT` section as (x, y, type, owner), kept from the map's load for UV-03.
+static PLACED: Mutex<Vec<(u16, u16, u8, u8)>> = Mutex::new(Vec::new());
 
 /// `PlayerMatchResult` values.
 const RESULT_DEFEAT: u8 = 2;
@@ -56,6 +81,9 @@ type OrderFn = unsafe extern "C" fn(*mut c_void, i32, i32, *mut c_void, usize);
 type PushFn = unsafe extern "C" fn(*const u8, i32, u32);
 type TileFn = unsafe extern "C" fn(*mut c_void);
 type TileFreeFn = unsafe extern "C" fn(*const i16) -> bool;
+type RetypeFn = unsafe extern "C" fn(*mut c_void, u32);
+type TileAtFn = unsafe extern "C" fn(i32, i32);
+type DamageFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32);
 
 /// The game's unit record: its size and the fields read here.
 const UNIT_SIZE: usize = 0x98;
@@ -71,6 +99,17 @@ const UNIT_MANA: usize = 0x26;
 const UNIT_KIND: usize = 0x27;
 const UNIT_MOVE_CLASS: usize = 0x2a;
 const UNIT_OWNER: usize = 0x2c;
+/// A byte of flags; this bit asks the game to draw the unit again.
+const UNIT_DRAW: usize = 6;
+const DRAW_AGAIN: u8 = 0x20;
+/// A worker's or a tanker's flags, and the bits read here: it carries a load; a worker's load is
+/// gold (else lumber).
+const UNIT_WORK: usize = 0x75;
+const WORK_CARRYING: u8 = 0x20;
+const WORK_GOLD: u8 = 0x80;
+/// What is left in a mine, an oil patch or a platform: a u16 of loads of 100.
+const UNIT_LOADS: usize = 0x82;
+const LOAD: u32 = 100;
 /// The tile it is heading for (two u16); its own tile when it stands.
 const UNIT_GOAL_X: usize = 0x6c;
 const UNIT_GOAL_Y: usize = 0x6e;
@@ -93,6 +132,7 @@ const UNIT_KINDS: u8 = 110;
 /// `UnitTypeFlags` bits.
 const KIND_BUILDING: u32 = 0x20;
 const KIND_WORKER: u32 = 0x100;
+const KIND_TANKER: u32 = 0x200;
 const KIND_ON_RESOURCE: u32 = 0x800;
 const KIND_HAS_MANA: u32 = 0x20000;
 const KIND_CAN_ATTACK: u32 = 0x80000;
@@ -102,6 +142,21 @@ const KIND_MOBILE: u32 = 0x1f;
 const ORDER_STOP: u8 = 2;
 /// An order whose `OrderAllowed` entry has this bit is a spell: not given as a plain order.
 const ORDER_IS_SPELL: u32 = 0x20000;
+/// The unit types that hold a resource: the two oil platforms, the gold mine, the oil patch.
+const KINDS_WITH_RESOURCE: [u8; 4] = [86, 87, 92, 93];
+/// A tile's kind: a forest tile, one a worker is chopping, a rock tile. Open ground holds its
+/// pathing region instead: a value with `KIND_REGION` set, below `KIND_MARKS`.
+const KIND_TREE: u16 = 0xFFFE;
+const KIND_TREE_TAKEN: u16 = 0xFFFC;
+const KIND_ROCK: u16 = 0xFFFD;
+const KIND_REGION: u16 = 0x4000;
+const KIND_MARKS: u16 = 0xFFFA;
+/// A tile's flags: either bit says a wall stands on it.
+const TILE_WALL: u16 = 0x0C;
+/// A wall has fewer stages than this; the count only bounds the loop.
+const WALL_STAGES: usize = 8;
+/// The fog's shade and explored maps hold this for a tile in the dark, and 0 for one in full view.
+const FOG_DARK: u8 = 0x10;
 /// How far from the tile asked for a place is searched, as the game does for a trained unit.
 const PLACE_RADIUS: i32 = 12;
 type RecordFn = unsafe extern "thiscall" fn(*mut c_void, u32);
@@ -179,6 +234,47 @@ struct Addresses {
     place_class: usize,
     place_region: usize,
     kind_class: usize,
+    /// 16 bytes for each player: 1 where it treats the other player as an ally. The routine
+    /// brings the colours the local player sees others in up to date.
+    stance: usize,
+    relation_colours: usize,
+    /// u8 for each player: a bit for each player that sees what it sees.
+    vision: usize,
+    /// Pointers to the fog's maps, a byte a tile: what the local player has explored, how dark
+    /// each tile is drawn, and for the game's rules a bit for each player that does not see it.
+    fog_explored: usize,
+    fog_shade: usize,
+    fog_hidden: usize,
+    /// For each player: u16 counts, then u32 totals mined, the race (u8).
+    units_alive: usize,
+    buildings_standing: usize,
+    units_lost: usize,
+    buildings_lost: usize,
+    kills: usize,
+    razings: usize,
+    rescued: usize,
+    delivered: usize,
+    mined: [usize; 3],
+    races: usize,
+    /// u32 for each player, a bit for each: what it may build, research and learn, and what it
+    /// has researched. For each order id a u16: a spell's mana cost.
+    allowed: [usize; 3],
+    learned: usize,
+    spell_cost: usize,
+    /// The game's routines that take a unit out of its count tables, change its type, and put it
+    /// back in the tables.
+    tables_remove: usize,
+    retype: usize,
+    tables_add: usize,
+    /// Pointers to a u16 a tile: its flags, and its kind (a forest or rock mark, or the pathing
+    /// region of open ground). The u16 is the region a cleared tile gets; the routines clear a
+    /// forest tile, clear a rock tile, and take a wall tile one stage down.
+    tile_flags: usize,
+    tile_kind: usize,
+    fill_region: usize,
+    remove_tree: usize,
+    remove_rock: usize,
+    wall_damage: usize,
 }
 
 fn lookup(host: &W2rHost, name: &str) -> Result<(W2rHandle, usize), String> {
@@ -229,6 +325,42 @@ impl Addresses {
             place_class: get("PlaceMoveClass")?,
             place_region: get("PlaceSameRegion")?,
             kind_class: get("UnitTypeMoveClass")?,
+            stance: get("DiplomacyStance")?,
+            relation_colours: get("RelationColours")?,
+            vision: get("VisionMasks")?,
+            fog_explored: get("FogExploredPtr")?,
+            fog_shade: get("FogShadePtr")?,
+            fog_hidden: get("FogVisibilityPtr")?,
+            units_alive: get("PlayerUnitsAlive")?,
+            buildings_standing: get("PlayerBuildingsStanding")?,
+            units_lost: get("ScoreUnitsLost")?,
+            buildings_lost: get("ScoreBuildingsLost")?,
+            kills: get("ScoreUnitsKilled")?,
+            razings: get("ScoreBuildingsRazed")?,
+            rescued: get("ScoreRescued")?,
+            delivered: get("ScoreDelivered")?,
+            mined: [
+                get("ScoreGoldMined")?,
+                get("ScoreLumberMined")?,
+                get("ScoreOilMined")?,
+            ],
+            races: get("PlayerRaces")?,
+            allowed: [
+                get("AllowedUnits")?,
+                get("AllowedUpgrades")?,
+                get("AllowedSpells")?,
+            ],
+            learned: get("LearnedSpells")?,
+            spell_cost: get("SpellManaCost")?,
+            tables_remove: get("UnitRemoveFromTables")?,
+            retype: get("UnitSetType")?,
+            tables_add: get("UnitAddToTables")?,
+            tile_flags: get("TileFlagsPtr")?,
+            tile_kind: get("TileKindPtr")?,
+            fill_region: get("TerrainFillRegion")?,
+            remove_tree: get("TerrainRemoveTree")?,
+            remove_rock: get("TerrainRemoveRock")?,
+            wall_damage: get("WallDamage")?,
         })
     }
 
@@ -411,11 +543,71 @@ impl Live {
             mana,
             finished: state & STATE_FINISHED != 0,
             inside: state & STATE_INSIDE != 0,
+            cargo: self.cargo(record, kind),
         })
+    }
+
+    /// What a worker or a tanker carries; nothing for any other unit.
+    fn cargo(&self, record: usize, kind: u8) -> u8 {
+        let flags = self.kind_flags(kind);
+        if flags & (KIND_WORKER | KIND_TANKER) == 0 {
+            return CARGO_NONE;
+        }
+        // SAFETY: a byte of a living unit's record.
+        let work = unsafe { core::ptr::read_volatile((record + UNIT_WORK) as *const u8) };
+        match (work & WORK_CARRYING != 0, flags & KIND_TANKER != 0) {
+            (false, _) => CARGO_NONE,
+            (true, true) => CARGO_OIL,
+            (true, false) if work & WORK_GOLD != 0 => CARGO_GOLD,
+            (true, false) => CARGO_LUMBER,
+        }
+    }
+
+    /// A u16 of a per-player table.
+    fn count(&self, table: usize, player: u8) -> u32 {
+        // SAFETY: the game's per-player u16 tables hold 16 players.
+        u32::from(unsafe {
+            core::ptr::read_unaligned((table + usize::from(player & 15) * 2) as *const u16)
+        })
+    }
+
+    /// Sets or clears one bit of a per-player u32 table.
+    fn set_bit(&self, table: usize, player: u8, bit: u8, on: bool) {
+        let at = (table + usize::from(player & 15) * 4) as *mut u32;
+        // SAFETY: the game's per-player u32 tables hold 16 players; on the main thread inside
+        // the step.
+        unsafe {
+            let now = core::ptr::read_unaligned(at);
+            let mask = 1u32 << (bit & 31);
+            core::ptr::write_unaligned(at, if on { now | mask } else { now & !mask });
+        }
     }
 }
 
 impl Game for Live {
+    fn placed(&self, index: u16) -> Option<u16> {
+        let (x, y, kind, owner) = *PLACED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(usize::from(index))?;
+        // The game makes the map's units where the section says, before the first step, and no
+        // unit has left its tile by the end of that step. It may have made the other race's unit
+        // of the pair (a player who chose the other race), or none (a start location, a player
+        // who is not in the game). The owner is the one the section names.
+        let mut found = None;
+        self.units(&mut |unit| {
+            if found.is_none()
+                && u16::from(unit.x) == x
+                && u16::from(unit.y) == y
+                && unit.owner == owner
+                && unit.kind | 1 == kind | 1
+            {
+                found = Some(unit.slot);
+            }
+        });
+        found
+    }
+
     fn units(&self, each: &mut dyn FnMut(&Unit)) {
         let (_, count) = self.unit_array();
         for slot in 0..count {
@@ -438,6 +630,7 @@ impl Game for Live {
                 worker: false,
                 max_hp: 1,
                 mana: false,
+                resource: false,
             };
         }
         let flags = self.kind_flags(kind);
@@ -459,6 +652,7 @@ impl Game for Live {
                 core::ptr::read_unaligned((self.a.max_hp + usize::from(kind) * 2) as *const u16)
             },
             mana: flags & KIND_HAS_MANA != 0,
+            resource: KINDS_WITH_RESOURCE.contains(&kind),
         }
     }
 
@@ -677,6 +871,52 @@ impl Game for Live {
         }
     }
 
+    fn cast(&mut self, slot: u16, order: u8, x: u8, y: u8, target: Option<u16>) {
+        let Some(record) = self.record(slot) else {
+            return;
+        };
+        let target = match target {
+            None => core::ptr::null_mut(),
+            Some(slot) => match self.record(slot) {
+                Some(record) => record as *mut c_void,
+                None => return,
+            },
+        };
+        let side = self.map_side();
+        // A spell is an order like any other to the game's order routine, which a player's cast
+        // reaches after the command card has checked the research. The spell's own routine then
+        // walks the caster into range and takes the mana, or drops the order when there is not
+        // enough.
+        // SAFETY: the unit's record and the game's order tables, read on the main thread.
+        unsafe {
+            let state = core::ptr::read_unaligned((record + UNIT_STATE) as *const u16);
+            let kind = core::ptr::read_volatile((record + UNIT_KIND) as *const u8);
+            let entry = usize::from(order);
+            let handler =
+                core::ptr::read_unaligned((self.a.order_handlers + entry * 4) as *const usize);
+            let needs = core::ptr::read_unaligned((self.a.order_allowed + entry * 4) as *const u32);
+            if state & STATE_NO_ORDERS != 0
+                || self.kind_flags(kind) & KIND_MOBILE == 0
+                || handler == 0
+                || needs & ORDER_IS_SPELL == 0
+                || x >= side
+                || y >= side
+            {
+                return;
+            }
+            core::ptr::write_unaligned(self.a.order_current as *mut u16, u16::from(order));
+            core::mem::transmute::<usize, OrderFn>(self.a.unit_order)(
+                record as *mut c_void,
+                i32::from(x),
+                i32::from(y),
+                target,
+                handler,
+            );
+            core::ptr::write_unaligned(self.a.order_current as *mut u16, 0);
+            core::ptr::write_unaligned((record + UNIT_ORDER_PENDING) as *mut u32, 0);
+        }
+    }
+
     fn set_hp(&mut self, slot: u16, hp: u16) {
         if let Some(record) = self.record(slot) {
             // SAFETY: the unit's hit points, written on the main thread inside the step.
@@ -762,6 +1002,439 @@ impl Game for Live {
         // SAFETY: a u32 global of the game.
         unsafe { core::ptr::read_unaligned(self.a.seed as *const u32) }
     }
+
+    fn mem(&self, value: Mem, player: u8) -> u32 {
+        let mined = |which: usize| {
+            // SAFETY: the game's per-player u32 totals.
+            unsafe {
+                core::ptr::read_unaligned(
+                    (self.a.mined[which] + usize::from(player & 15) * 4) as *const u32,
+                )
+            }
+        };
+        match value {
+            Mem::Gold => self.resource(player, 0),
+            Mem::Lumber => self.resource(player, 1),
+            Mem::Oil => self.resource(player, 2),
+            Mem::GoldMined => mined(0),
+            Mem::LumberMined => mined(1),
+            Mem::OilMined => mined(2),
+            Mem::UnitsAlive => self.count(self.a.units_alive, player),
+            Mem::BuildingsStanding => self.count(self.a.buildings_standing, player),
+            Mem::UnitsLost => self.count(self.a.units_lost, player),
+            Mem::BuildingsLost => self.count(self.a.buildings_lost, player),
+            Mem::Kills => self.count(self.a.kills, player),
+            Mem::Razings => self.count(self.a.razings, player),
+            Mem::Rescued => self.count(self.a.rescued, player),
+            Mem::Delivered => self.count(self.a.delivered, player),
+            Mem::Race => u32::from(self.a.byte(self.a.races, player)),
+            Mem::Controller => u32::from(self.a.byte(self.a.owner, player)),
+        }
+    }
+
+    fn allied(&self, a: u8, b: u8) -> bool {
+        self.a
+            .byte(self.a.stance + usize::from(a & 15) * 16, b & 15)
+            != 0
+    }
+
+    fn set_allied(&mut self, a: u8, b: u8, allied: bool) {
+        let at = self.a.stance + usize::from(a & 15) * 16 + usize::from(b & 15);
+        // SAFETY: the game's alliance table, written on the main thread inside the step as the
+        // game's own alliance order does; then its routine that works out the colours the local
+        // player sees the others in.
+        unsafe {
+            core::ptr::write_volatile(at as *mut u8, u8::from(allied));
+            core::mem::transmute::<usize, VoidFn>(self.a.relation_colours)();
+        }
+    }
+
+    fn set_vision(&mut self, a: u8, b: u8, share: bool) {
+        if a >= 8 || b >= 8 {
+            return;
+        }
+        let at = (self.a.vision + usize::from(a)) as *mut u8;
+        // SAFETY: the game's shared vision bytes, one for each of 8 players.
+        unsafe {
+            let now = core::ptr::read_volatile(at);
+            let bit = 1u8 << b;
+            core::ptr::write_volatile(at, if share { now | bit } else { now & !bit });
+        }
+    }
+
+    fn reveal(&mut self, player: u8, left: u8, top: u8, right: u8, bottom: u8) {
+        if player >= 8 {
+            return;
+        }
+        let side = usize::from(self.map_side());
+        // What the game's own sight does to a tile a unit sees at its brightest: for the rules,
+        // the tile stops being hidden from the player and from those who share its vision; on
+        // the screen of a machine whose player is one of those, it is explored and lit. The
+        // game darkens what no unit sees again by itself.
+        // SAFETY: the fog's three maps, `side * side` bytes each, and the shared vision bytes,
+        // on the main thread inside the step.
+        unsafe {
+            let sees = core::ptr::read_volatile((self.a.vision + usize::from(player)) as *const u8)
+                | (1 << player);
+            let shown = self.local < 8 && sees & (1 << self.local) != 0;
+            let hidden = core::ptr::read_unaligned(self.a.fog_hidden as *const usize) as *mut u8;
+            let explored =
+                core::ptr::read_unaligned(self.a.fog_explored as *const usize) as *mut u8;
+            let shade = core::ptr::read_unaligned(self.a.fog_shade as *const usize) as *mut u8;
+            if hidden.is_null() || explored.is_null() || shade.is_null() {
+                return;
+            }
+            for y in usize::from(top)..usize::from(bottom).min(side) {
+                for x in usize::from(left)..usize::from(right).min(side) {
+                    let tile = y * side + x;
+                    *hidden.add(tile) &= !sees;
+                    if shown {
+                        *explored.add(tile) = 0;
+                        *shade.add(tile) = 0;
+                    }
+                }
+            }
+        }
+        let _ = FOG_DARK;
+    }
+
+    fn spell_known(&self, player: u8, bit: u8) -> bool {
+        // SAFETY: the game's per-player u32 of researched spells.
+        let known = unsafe {
+            core::ptr::read_unaligned((self.a.learned + usize::from(player & 15) * 4) as *const u32)
+        };
+        known & (1 << (bit & 31)) != 0
+    }
+
+    fn spell_cost(&self, order: u8) -> u8 {
+        // SAFETY: the game's table of a u16 for each order id.
+        let cost = unsafe {
+            core::ptr::read_unaligned((self.a.spell_cost + usize::from(order) * 2) as *const u16)
+        };
+        cost.min(255) as u8
+    }
+
+    fn set_allowed(&mut self, player: u8, what: Allow, id: u8, allow: bool) {
+        match what {
+            Allow::Unit => self.set_bit(self.a.allowed[0], player, id, allow),
+            Allow::Upgrade => self.set_bit(self.a.allowed[1], player, id, allow),
+            // A spell the player may use is one it has: allowed and researched go together.
+            Allow::Spell => {
+                self.set_bit(self.a.allowed[2], player, id, allow);
+                self.set_bit(self.a.learned, player, id, allow);
+            }
+        }
+    }
+
+    fn transform(&mut self, slot: u16, kind: u8) -> bool {
+        let Some(record) = self.record(slot) else {
+            return false;
+        };
+        if kind >= UNIT_KINDS {
+            return false;
+        }
+        // SAFETY: the unit's record and the game's type tables, on the main thread.
+        let (state, from) = unsafe {
+            (
+                core::ptr::read_unaligned((record + UNIT_STATE) as *const u16),
+                core::ptr::read_volatile((record + UNIT_KIND) as *const u8),
+            )
+        };
+        let class = |kind: u8| unsafe {
+            core::ptr::read_volatile((self.a.kind_class + usize::from(kind)) as *const u8)
+        };
+        // The game's routine is the one research uses to turn every archer into a ranger: it is
+        // for a man that becomes another man that moves the same way.
+        let fixed = |kind: u8| {
+            let flags = self.kind_flags(kind);
+            flags & KIND_BUILDING != 0 || flags & KIND_MOBILE == 0
+        };
+        if state & STATE_NO_ORDERS != 0
+            || from >= UNIT_KINDS
+            || fixed(from)
+            || fixed(kind)
+            || class(from) != class(kind)
+        {
+            return false;
+        }
+        // As the game does it: out of the count tables as the old type, the type changed, back
+        // in as the new one, and drawn again.
+        // SAFETY: the game's three routines on a living unit's record, on the main thread inside
+        // the step.
+        unsafe {
+            core::mem::transmute::<usize, TileFn>(self.a.tables_remove)(record as *mut c_void);
+            core::mem::transmute::<usize, RetypeFn>(self.a.retype)(
+                record as *mut c_void,
+                u32::from(kind),
+            );
+            core::mem::transmute::<usize, TileFn>(self.a.tables_add)(record as *mut c_void);
+            let draw = (record + UNIT_DRAW) as *mut u8;
+            core::ptr::write_volatile(draw, core::ptr::read_volatile(draw) | DRAW_AGAIN);
+        }
+        true
+    }
+
+    fn resource_left(&self, slot: u16) -> u32 {
+        match self.record(slot) {
+            // SAFETY: a u16 of a living unit's record.
+            Some(record) => unsafe {
+                u32::from(core::ptr::read_unaligned(
+                    (record + UNIT_LOADS) as *const u16,
+                )) * LOAD
+            },
+            None => 0,
+        }
+    }
+
+    fn set_resource_left(&mut self, slot: u16, amount: u32) {
+        let Some(record) = self.record(slot) else {
+            return;
+        };
+        let loads = (amount / LOAD).min(u32::from(u16::MAX)) as u16;
+        if loads == 0 {
+            // The game destroys a mine when a worker takes its last load; a count of 0 left
+            // standing would never run out.
+            self.kill(slot);
+            return;
+        }
+        // SAFETY: a u16 of a living unit's record, on the main thread inside the step.
+        unsafe { core::ptr::write_unaligned((record + UNIT_LOADS) as *mut u16, loads) };
+    }
+
+    fn invincible(&self, slot: u16) -> bool {
+        let Some(unit) = self.read_unit(slot) else {
+            return false;
+        };
+        INVINCIBLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(slot, unit.serial))
+    }
+
+    fn set_invincible(&mut self, slot: u16, on: bool) {
+        let Some(unit) = self.read_unit(slot) else {
+            return;
+        };
+        let mut list = INVINCIBLE.lock().unwrap_or_else(|e| e.into_inner());
+        // A slot is used again after its unit dies: an entry for an earlier unit goes.
+        list.retain(|&(s, _)| s != slot);
+        if on {
+            list.push((slot, unit.serial));
+        }
+        INVINCIBLE_COUNT.store(list.len(), Ordering::Release);
+    }
+
+    fn timer(&mut self, ticks: Option<u32>) {
+        show_timer(ticks);
+    }
+
+    fn clear_terrain(&mut self, what: Terrain, left: u8, top: u8, right: u8, bottom: u8) {
+        let side = usize::from(self.map_side());
+        let (left, top) = (usize::from(left), usize::from(top));
+        let (right, bottom) = (usize::from(right).min(side), usize::from(bottom).min(side));
+        if left >= right || top >= bottom {
+            return;
+        }
+        // The game's own routines, a tile at a time: the ones a demolition runs for the tiles
+        // around it. They redraw the tiles next to the cleared one and join the pathing regions.
+        // SAFETY: the two per-tile maps, `side * side` u16 each, and the game's routines, on the
+        // main thread inside the step.
+        unsafe {
+            let flags = core::ptr::read_unaligned(self.a.tile_flags as *const usize) as *const u16;
+            let kinds = core::ptr::read_unaligned(self.a.tile_kind as *const usize) as *const u16;
+            if flags.is_null() || kinds.is_null() {
+                return;
+            }
+            if what == Terrain::Walls {
+                let wall = core::mem::transmute::<usize, TileAtFn>(self.a.wall_damage);
+                for y in top..bottom {
+                    for x in left..right {
+                        for _ in 0..WALL_STAGES {
+                            if core::ptr::read_unaligned(flags.add(y * side + x)) & TILE_WALL == 0 {
+                                break;
+                            }
+                            wall(x as i32, y as i32);
+                        }
+                    }
+                }
+                return;
+            }
+            let (routine, wanted): (usize, &[u16]) = match what {
+                Terrain::Trees => (self.a.remove_tree, &[KIND_TREE, KIND_TREE_TAKEN]),
+                _ => (self.a.remove_rock, &[KIND_ROCK]),
+            };
+            let remove = core::mem::transmute::<usize, TileAtFn>(routine);
+            let kind_at = |x: usize, y: usize| core::ptr::read_unaligned(kinds.add(y * side + x));
+            // The open ground next to a tile, if there is any: its pathing region.
+            let region_by = |x: usize, y: usize| {
+                for ny in y.saturating_sub(1)..(y + 2).min(side) {
+                    for nx in x.saturating_sub(1)..(x + 2).min(side) {
+                        let near = kind_at(nx, ny);
+                        if near & KIND_REGION != 0 && near < KIND_MARKS {
+                            return Some(near);
+                        }
+                    }
+                }
+                None
+            };
+            // A cleared tile takes the region of the open ground next to it, as it takes the
+            // region the worker or the sapper stands in. So the tiles are cleared from the open
+            // ground inwards: a pass clears the ones that have open ground by them, until a pass
+            // finds none. What is left then has no open ground anywhere around it: one tile of it
+            // gets the region the game's wall remover falls back to, and the passes go on.
+            let width = right - left;
+            let mut tried = vec![false; width * (bottom - top)];
+            loop {
+                let mut cleared = false;
+                let mut stranded = None;
+                for y in top..bottom {
+                    for x in left..right {
+                        let mark = (y - top) * width + (x - left);
+                        if tried[mark] || !wanted.contains(&kind_at(x, y)) {
+                            continue;
+                        }
+                        let Some(region) = region_by(x, y) else {
+                            stranded.get_or_insert((x, y, mark));
+                            continue;
+                        };
+                        tried[mark] = true;
+                        cleared = true;
+                        core::ptr::write_unaligned(self.a.fill_region as *mut u16, region);
+                        remove(x as i32, y as i32);
+                    }
+                }
+                if cleared {
+                    continue;
+                }
+                let Some((x, y, mark)) = stranded else {
+                    break;
+                };
+                tried[mark] = true;
+                core::ptr::write_unaligned(self.a.fill_region as *mut u16, KIND_REGION);
+                remove(x as i32, y as i32);
+            }
+        }
+    }
+}
+
+/// The game's pace in steps a second, measured about once a second from the clock. It is used
+/// only to show the countdown, which is not game state.
+fn pace(step: u32) -> f32 {
+    let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match *pace {
+        Some((then, at, rate)) if step > at => {
+            let seconds = now.duration_since(then).as_secs_f32();
+            if seconds >= 1.0 {
+                // A pause shows as a very slow second: keep the pace from before it.
+                let measured = (step - at) as f32 / seconds;
+                let rate = if measured >= 5.0 { measured } else { rate };
+                *pace = Some((now, step, rate));
+                rate
+            } else {
+                rate
+            }
+        }
+        _ => {
+            *pace = Some((now, step, DEFAULT_PACE));
+            DEFAULT_PACE
+        }
+    }
+}
+
+/// LDR-07: the countdown as `m:ss` at the top of the screen, or no line for `None`. The time is
+/// what is left at the pace the game is running at.
+fn show_timer(ticks: Option<u32>) {
+    let Some(host) = host() else { return };
+    if host.struct_size < W2R_HOST_HUD_TEXT_SIZE {
+        return;
+    }
+    let text = match ticks {
+        None => String::new(),
+        Some(ticks) => {
+            let rate = PACE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map_or(DEFAULT_PACE, |(_, _, rate)| rate);
+            let seconds = (ticks as f32 / rate.max(1.0)).ceil() as u32;
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        }
+    };
+    let mut shown = TIMER_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+    if *shown != text {
+        unsafe { (host.hud_text_set)(host.token, s(TIMER_KEY), s(&text), W2R_HUD_TOP_CENTER) };
+        *shown = text;
+    }
+}
+
+/// In place of the game's `ApplyDamage(attacker, target, damage)`: damage to an invincible unit
+/// is dropped.
+unsafe extern "C" fn damage_detour(attacker: *mut c_void, target: *mut c_void, damage: u32) {
+    if INVINCIBLE_COUNT.load(Ordering::Acquire) != 0 && !target.is_null() {
+        if let Some(a) = addresses() {
+            let live = Live {
+                a,
+                local: u8::MAX,
+                results: Vec::new(),
+            };
+            if let Some(slot) = live.slot_of(target) {
+                // SAFETY: a record inside the game's unit array.
+                let serial = unsafe {
+                    core::ptr::read_unaligned((target as usize + UNIT_SERIAL) as *const u32)
+                };
+                let list = INVINCIBLE.lock().unwrap_or_else(|e| e.into_inner());
+                if list.contains(&(slot, serial)) {
+                    return;
+                }
+            }
+        }
+    }
+    let original = DAMAGE_ORIGINAL.load(Ordering::Acquire);
+    if !original.is_null() {
+        // SAFETY: the trampoline to the game's function, with the arguments it was called with.
+        unsafe {
+            core::mem::transmute::<*mut c_void, DamageFn>(original)(attacker, target, damage)
+        };
+    }
+}
+
+/// Hooks the game's damage routine for a document that asks for invincible units.
+fn hook_damage(host: &W2rHost) -> bool {
+    if DAMAGE_HOOK.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let mut original: *mut c_void = core::ptr::null_mut();
+    let mut hook: W2rHandle = 0;
+    let status = unsafe {
+        (host.hook_install)(
+            host.token,
+            DAMAGE_SYMBOL.load(Ordering::Acquire),
+            damage_detour as *mut c_void,
+            &mut original,
+            &mut hook,
+        )
+    };
+    if status != W2R_OK {
+        log(
+            host,
+            W2R_LOG_ERROR,
+            &format!("cannot make units invincible ({status})"),
+        );
+        return false;
+    }
+    DAMAGE_ORIGINAL.store(original, Ordering::Release);
+    DAMAGE_HOOK.store(hook, Ordering::Release);
+    true
+}
+
+/// Takes the damage hook out and forgets the invincible units.
+fn unhook_damage() {
+    INVINCIBLE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    INVINCIBLE_COUNT.store(0, Ordering::Release);
+    let hook = DAMAGE_HOOK.swap(0, Ordering::AcqRel);
+    if let (Some(host), true) = (host(), hook != 0) {
+        unsafe { (host.hook_remove)(host.token, hook) };
+    }
 }
 
 /// Drops the engine and undoes what it had changed in the game.
@@ -771,6 +1444,9 @@ fn drop_engine(slot: &mut Option<Engine>) -> Option<Engine> {
         if let Some(a) = addresses() {
             a.rules_back();
         }
+        unhook_damage();
+        show_timer(None);
+        *PACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     engine
 }
@@ -778,6 +1454,7 @@ fn drop_engine(slot: &mut Option<Engine>) -> Option<Engine> {
 fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
     // `data` is valid only during this call; the parser copies what it keeps.
     let body = unsafe { core::slice::from_raw_parts(section.data, section.len as usize) };
+    let placed = placed_units(section);
     let mut slot = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     drop_engine(&mut slot);
     match doc::parse_section(body) {
@@ -792,6 +1469,27 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
                     if document.rules_off { "off" } else { "kept" }
                 ),
             );
+            // UV-03: a placed unit that the map does not have.
+            if let Some(i) = document.unit_vars.iter().position(|v| {
+                v.placed
+                    .is_some_and(|entry| usize::from(entry) >= placed.len())
+            }) {
+                MAP_UP.store(false, Ordering::Release);
+                let at = format!("/unitVars/{i}/placed");
+                log(
+                    host,
+                    W2R_LOG_WARN,
+                    &format!("map refused: bad_value at {at:?}"),
+                );
+                unsafe { (host.map_load_fail)(host.token, s("bad_value"), s(&at)) };
+                return;
+            }
+            *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = placed;
+            if document.features & doc::FEATURE_INVINCIBLE != 0 && !hook_damage(host) {
+                MAP_UP.store(false, Ordering::Release);
+                unsafe { (host.map_load_fail)(host.token, s("unsupported"), s("/requires")) };
+                return;
+            }
             *slot = Some(Engine::new(document));
             MAP_UP.store(true, Ordering::Release);
         }
@@ -805,6 +1503,39 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
             unsafe { (host.map_load_fail)(host.token, s(fault.code), s(&fault.pointer)) };
         }
     }
+}
+
+/// The entries of the map's `UNIT` section, from the map file the host hands over with ours.
+/// None from a host that does not hand the file over.
+fn placed_units(section: &W2rEvtMapSection) -> Vec<(u16, u16, u8, u8)> {
+    let has_map = section.struct_size as usize >= core::mem::size_of::<W2rEvtMapSection>();
+    if !has_map || section.map.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the whole map file, valid during the callback.
+    let map = unsafe { core::slice::from_raw_parts(section.map, section.map_len as usize) };
+    let mut at = 0;
+    while let Some(head) = map.get(at..at + 8) {
+        let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let Some(body) = map.get(at + 8..(at + 8).saturating_add(len)) else {
+            break;
+        };
+        if &head[..4] == b"UNIT" {
+            return body
+                .chunks_exact(8)
+                .map(|u| {
+                    (
+                        u16::from_le_bytes([u[0], u[1]]),
+                        u16::from_le_bytes([u[2], u[3]]),
+                        u[4],
+                        u[5],
+                    )
+                })
+                .collect();
+        }
+        at += 8 + len;
+    }
+    Vec::new()
 }
 
 fn on_step(host: &W2rHost, step: &W2rEvtSimStep) {
@@ -824,6 +1555,9 @@ fn on_step(host: &W2rHost, step: &W2rEvtSimStep) {
         }
         let first = !engine.started();
         let fired = engine.fired;
+        if engine.features() & doc::FEATURE_TIMER != 0 {
+            pace(step.step);
+        }
         let mut game = Live {
             a,
             local: step.local_player,
@@ -948,10 +1682,16 @@ unsafe extern "C" fn on_load(host: *const W2rHost) -> W2rStatus {
         return W2R_E_UNSUPPORTED;
     }
     HOST.store(host.cast_mut(), Ordering::Release);
-    let found = Addresses::find(h)
-        .and_then(|a| lookup(h, "GlobalSaveRecordMission").map(|(record, _)| (a, record)));
+    let found = Addresses::find(h).and_then(|a| {
+        let (record, _) = lookup(h, "GlobalSaveRecordMission")?;
+        let (damage, _) = lookup(h, "ApplyDamage")?;
+        Ok((a, record, damage))
+    });
     let (a, record) = match found {
-        Ok(found) => found,
+        Ok((a, record, damage)) => {
+            DAMAGE_SYMBOL.store(damage, Ordering::Release);
+            (a, record)
+        }
         Err(why) => {
             log(
                 h,
