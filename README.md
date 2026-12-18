@@ -10,8 +10,8 @@ names in the code comments (`RUN-02`, `VAR-04` and so on) are that document's.
 
 ## Status
 
-An early version. It runs in single player and has been tried in the game; nothing about multiplayer,
-saved games or replays is done yet.
+An early version. It runs in single player and in multiplayer Arcade games, and has been tried in the game
+(three copies in one match); saved games and replays are not done yet.
 
 What a document may use today:
 
