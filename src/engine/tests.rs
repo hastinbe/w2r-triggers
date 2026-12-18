@@ -110,7 +110,7 @@ fn unit(slot: u16, kind: u8, owner: u8, x: u8, y: u8) -> Unit {
 }
 
 impl Game for Fake {
-    fn briefing(&mut self, title: &str, text: &str, background: u8) {
+    fn briefing(&mut self, _player: u8, title: &str, text: &str, background: u8) {
         self.briefings
             .push((title.to_owned(), text.to_owned(), background));
     }

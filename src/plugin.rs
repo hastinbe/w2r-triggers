@@ -956,7 +956,12 @@ impl Game for Live {
         };
     }
 
-    fn briefing(&mut self, title: &str, text: &str, background: u8) {
+    fn briefing(&mut self, player: u8, title: &str, text: &str, background: u8) {
+        // BRF-02: only on the machine whose local player the briefing is for. In a networked
+        // match the host shows it over the match without a pause (a skippable panel).
+        if player != self.local {
+            return;
+        }
         show_briefing(title, text, background);
     }
 

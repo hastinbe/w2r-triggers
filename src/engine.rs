@@ -97,9 +97,10 @@ pub trait Game {
     /// Shows a text on the message line of the machine whose local player is `player`, and
     /// nowhere else (TXT-02). It changes no game state.
     fn text(&mut self, player: u8, text: &str, yellow: bool, seconds: u8);
-    /// Shows a briefing over the match and pauses it until the player continues (BRF-02): single
-    /// player only, a local action that changes no game state. `background` is 0 to 3.
-    fn briefing(&mut self, title: &str, text: &str, background: u8);
+    /// Shows a briefing for `player` (BRF-02): a local action that changes no game state. In single
+    /// player the host pauses the match until the player continues; in a networked match it shows
+    /// a skippable panel over the running match. `background` is 0 to 3.
+    fn briefing(&mut self, player: u8, title: &str, text: &str, background: u8);
     /// The map to start after a victory (NXT-01); an empty name takes it back.
     fn next_scenario(&mut self, file: &str);
     /// The map's width and height in tiles.
@@ -921,11 +922,12 @@ impl Engine {
                 game.text(current, &line, yellow, seconds);
             }
             Action::Briefing(ref b) => {
-                // A local action: shown for a person's own trigger only. In a networked match
-                // the host shows nothing, so the game's state is the same either way.
+                // A local action: shown for a person's own trigger only, and by the game it is for
+                // (the game checks `player` against its local player). Nothing of the game's state
+                // changes, so the machines stay in step.
                 if game.is_human(current) {
                     let (title, text, background) = self.briefing_words(current, b);
-                    game.briefing(&title, &text, background);
+                    game.briefing(current, &title, &text, background);
                 }
             }
             Action::NextScenario(ref file) => game.next_scenario(file),
