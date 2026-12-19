@@ -1,6 +1,6 @@
 [package]
 name = "w2r-triggers"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
@@ -16,6 +16,9 @@ crate-type = ["cdylib", "rlib"]
 # The SDK branch with the draft map-section and step events (ABI 1.11.0).
 w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "51ed5e2" }
 w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "51ed5e2" }
+
+# Inflates a section stored deflated (flag bit 0); pure Rust.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [lints.clippy]
 # Exports and callbacks are called by the host; the ABI header documents the contract.

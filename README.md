@@ -24,6 +24,8 @@ What a document may use today:
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
 | Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
+A section may be stored deflated (header flag bit 0, a zlib stream of the JSON). The size limit applies to the inflated JSON, so a small stored section cannot expand past it.
+
 One block of the spec is refused when the map loads, with the code `unsupported` and a JSON
 pointer to it, so a map never half-works: `act.ai`.
 

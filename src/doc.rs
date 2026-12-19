@@ -754,7 +754,12 @@ const LATER_ACTIONS: [&str; 0] = [];
 /// The game's AI scripts by the names the stock ones go by (`Rez\ai.bin`: 0 to 127; 0x20 to 0x52 are the campaign's).
 const AI_SCRIPTS: [(&str, u8); 4] = [("landAttack", 0), ("passive", 1), ("sea", 0x19), ("air", 0x1a)];
 
-/// The `TRIG` section's body: the 12-byte header (spec §4.2) and the document after it.
+/// Section flag bit 0: the body after the header is a zlib stream (deflate) of the JSON document.
+pub const FLAG_DEFLATED: u16 = 1;
+
+/// The `TRIG` section's body: the 12-byte header (spec §4.2) and the document after it, plain or
+/// deflated (`FLAG_DEFLATED`). The size limit is on the JSON: a deflated body is inflated only up
+/// to `MAX_DOCUMENT` bytes, and a longer one is refused as `too_large`.
 pub fn parse_section(body: &[u8]) -> Result<Document, Fault> {
     if body.len() < 12 || &body[..4] != b"W2TR" {
         return fault("bad_section", "");
@@ -765,10 +770,17 @@ pub fn parse_section(body: &[u8]) -> Result<Document, Fault> {
     if format == 0 || format > FORMAT {
         return fault("bad_version", "");
     }
-    if flags != 0 || length != body.len() - 12 {
+    if flags & !FLAG_DEFLATED != 0 || length != body.len() - 12 {
         return fault("bad_section", "");
     }
-    parse_document(&body[12..])
+    if flags & FLAG_DEFLATED == 0 {
+        return parse_document(&body[12..]);
+    }
+    match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&body[12..], MAX_DOCUMENT) {
+        Ok(json) => parse_document(&json),
+        Err(e) if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => fault("too_large", ""),
+        Err(_) => fault("bad_section", ""),
+    }
 }
 
 /// The JSON document alone.

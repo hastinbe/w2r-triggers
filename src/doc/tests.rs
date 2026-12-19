@@ -309,7 +309,7 @@ fn the_section_header_comes_first() {
         "bad_version"
     );
     assert_eq!(
-        parse_section(&section(1, 1, len)).unwrap_err().code,
+        parse_section(&section(1, 2, len)).unwrap_err().code,
         "bad_section"
     );
     assert_eq!(
@@ -319,6 +319,52 @@ fn the_section_header_comes_first() {
     assert_eq!(parse_section(b"W2TR").unwrap_err().code, "bad_section");
     assert_eq!(parse_section(&[b'x'; 40]).unwrap_err().code, "bad_section");
 }
+#[test]
+fn a_section_may_be_stored_deflated() {
+    use miniz_oxide::deflate::compress_to_vec_zlib;
+    let wrap = |flags: u16, body: &[u8]| {
+        let mut out = b"W2TR".to_vec();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    };
+    let json = one("", "");
+    let plain = parse_section(&wrap(0, json.as_bytes())).unwrap();
+    let packed = compress_to_vec_zlib(json.as_bytes(), 9);
+    let inflated = parse_section(&wrap(FLAG_DEFLATED, &packed)).unwrap();
+    assert_eq!(plain.triggers.len(), inflated.triggers.len());
+    // Flagged deflated but not a zlib stream, or a cut stream.
+    assert_eq!(
+        parse_section(&wrap(FLAG_DEFLATED, json.as_bytes())).unwrap_err().code,
+        "bad_section"
+    );
+    assert_eq!(
+        parse_section(&wrap(FLAG_DEFLATED, &packed[..packed.len() / 2])).unwrap_err().code,
+        "bad_section"
+    );
+    // Unknown flag bits stay refused, with or without the deflated bit.
+    assert_eq!(parse_section(&wrap(3, &packed)).unwrap_err().code, "bad_section");
+    // The JSON inside is checked like any other: a duplicate key is refused after inflating.
+    let dup = compress_to_vec_zlib(br#"{"format":"war2-triggers","format":"war2-triggers"}"#, 9);
+    assert_eq!(parse_section(&wrap(FLAG_DEFLATED, &dup)).unwrap_err().code, "not_json");
+}
+
+#[test]
+fn a_deflated_bomb_is_refused_before_it_grows() {
+    use miniz_oxide::deflate::compress_to_vec_zlib;
+    // 8 MiB of spaces deflates to a few kilobytes, but the limit is on the inflated JSON.
+    let bomb = compress_to_vec_zlib(&vec![b' '; 8 * 1024 * 1024], 9);
+    assert!(bomb.len() < 64 * 1024);
+    let mut out = b"W2TR".to_vec();
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&FLAG_DEFLATED.to_le_bytes());
+    out.extend_from_slice(&(bomb.len() as u32).to_le_bytes());
+    out.extend_from_slice(&bomb);
+    assert_eq!(parse_section(&out).unwrap_err().code, "too_large");
+}
+
 fn with_locations(conditions: &str, actions: &str) -> String {
     format!(
         r#"{{"format":"war2-triggers","locations":[{{"id":1,"name":"Gate","rect":[10,20,14,24],"layers":["land"]}},{{"id":200,"name":"Sky","rect":[0,0,128,128],"layers":["air","sea"]}}],"triggers":[{{"players":["P1"],"conditions":[{conditions}],"actions":[{actions}]}}]}}"#

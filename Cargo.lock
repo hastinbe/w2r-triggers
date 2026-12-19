@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "w2r-abi"
 version = "1.11.0"
 source = "git+https://github.com/hastinbe/w2r-sdk?rev=51ed5e2#51ed5e28d24631cf22b06f797a1ce2f2fd6ab191"
@@ -14,8 +29,9 @@ source = "git+https://github.com/hastinbe/w2r-sdk?rev=51ed5e2#51ed5e28d24631cf22
 
 [[package]]
 name = "w2r-triggers"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
+ "miniz_oxide",
  "w2r-abi",
  "w2r-formats",
 ]
