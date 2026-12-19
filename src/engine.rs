@@ -5,7 +5,7 @@
 //! game state it asks for, and the order is fixed (players 0 to 7, then document order).
 
 use crate::doc::{
-    Action, Aim, Allow, Cargo, Condition, Document, Field, From, KillsOf, MAX_TEXT, Mem, Mod,
+    Action, Aim, Allow, Cargo, Condition, Document, Field, From, KillsOf, MAX_TEXT, Mem, Mod, RankOf,
     NEUTRAL, Num, Order, Pick, Players, Resource, SwitchDo, Terrain, TextPart, Toggle, UnitFilter,
     UnitRef, Units, Var, VarRef, VarTarget, Where, Who,
 };
@@ -214,6 +214,8 @@ pub struct Engine {
     /// The countdown, in ticks: it runs while it is above 0 and not paused (VAR-05).
     timer: u32,
     timer_paused: bool,
+    /// The custom score of each player (`act.score`).
+    scores: [u32; 8],
     rng: u32,
     finished: [bool; 8],
     /// What this cycle's actions decided for each player: `Some(true)` is a victory.
@@ -254,6 +256,7 @@ impl Engine {
             switches: [false; 256],
             timer: 0,
             timer_paused: false,
+            scores: [0; 8],
             rng: 0,
             finished: [false; 8],
             results: [None; 8],
@@ -800,6 +803,33 @@ impl Engine {
                     .filter(|&q| q != current && self.in_game(game, q))
                     .all(|q| self.commands(game, q, unit, location) < mine)
             }
+            Condition::CommandLeast { unit, location } => {
+                let mine = self.commands(game, current, unit, location);
+                (0..8)
+                    .filter(|&q| q != current && self.in_game(game, q))
+                    .all(|q| self.commands(game, q, unit, location) > mine)
+            }
+            Condition::Score { player, cmp, n } => {
+                let have = self.scores[usize::from(Self::one(current, player)) & 7];
+                cmp.holds(i64::from(have), self.value(current, n))
+            }
+            Condition::Rank { of, most } => {
+                let value = |p: u8| -> i64 {
+                    match of {
+                        RankOf::Kills => i64::from(game.mem(Mem::Kills, p)),
+                        RankOf::Razings => i64::from(game.mem(Mem::Razings, p)),
+                        RankOf::Both => i64::from(game.mem(Mem::Kills, p)) + i64::from(game.mem(Mem::Razings, p)),
+                        RankOf::Custom => i64::from(self.scores[usize::from(p) & 7]),
+                        RankOf::Gold => i64::from(game.resource(p, GOLD)),
+                        RankOf::Lumber => i64::from(game.resource(p, LUMBER)),
+                        RankOf::Oil => i64::from(game.resource(p, OIL)),
+                    }
+                };
+                let mine = value(current);
+                (0..8)
+                    .filter(|&q| q != current && self.in_game(game, q))
+                    .all(|q| if most { value(q) < mine } else { value(q) > mine })
+            }
             Condition::Kills { player, cmp, n, of } => {
                 let total: i64 = self
                     .players(game, current, player)
@@ -1272,6 +1302,17 @@ impl Engine {
                         _ => n,
                     };
                     game.set_resource(p, which, new);
+                }
+            }
+            Action::Score { player, modify, n } => {
+                let n = self.amount(current, n);
+                for p in self.players(game, current, player) {
+                    let slot = &mut self.scores[usize::from(p) & 7];
+                    *slot = match modify {
+                        Mod::Add => slot.saturating_add(n),
+                        Mod::Subtract => slot.saturating_sub(n),
+                        _ => n,
+                    };
                 }
             }
             Action::Transform { units, to } => {

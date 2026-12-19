@@ -280,6 +280,18 @@ pub enum KillsOf {
     Both,
 }
 
+/// What `cond.rank` compares between players.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankOf {
+    Kills,
+    Razings,
+    Both,
+    Custom,
+    Gold,
+    Lumber,
+    Oil,
+}
+
 /// What a spell is aimed at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aim {
@@ -328,10 +340,12 @@ pub const FEATURE_TERRAIN: u8 = 8;
 pub const FEATURE_AI: u8 = 16;
 pub const FEATURE_CUES: u8 = 32;
 pub const FEATURE_PAUSE: u8 = 64;
+pub const FEATURE_SCORE: u8 = 128;
 /// The optional features this engine runs (OPT-02).
 pub const FEATURES: u8 =
-    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN | FEATURE_AI | FEATURE_CUES | FEATURE_PAUSE;
-const FEATURE_NAMES: [(&str, u8); 7] = [
+    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN | FEATURE_AI | FEATURE_CUES | FEATURE_PAUSE | FEATURE_SCORE;
+const FEATURE_NAMES: [(&str, u8); 8] = [
+    ("score", FEATURE_SCORE),
     ("cues", FEATURE_CUES),
     ("pause", FEATURE_PAUSE),
     ("aiScripts", FEATURE_AI),
@@ -487,6 +501,24 @@ pub enum Condition {
         n: Num,
         of: KillsOf,
     },
+    /// The player's custom score (`act.score`) compared to `n`.
+    Score {
+        player: Who,
+        cmp: Cmp,
+        n: Num,
+    },
+    /// The current player is strictly first (`most`) or strictly last of the players in the game
+    /// on `of`; a tie is false.
+    Rank {
+        of: RankOf,
+        most: bool,
+    },
+    /// The current player has fewer finished matching units there than each other player in the
+    /// game; a tie is false.
+    CommandLeast {
+        unit: UnitFilter,
+        location: u8,
+    },
     /// The players in the game other than `player` that it is not allied with.
     Opponents {
         player: Who,
@@ -621,6 +653,12 @@ pub enum Action {
     },
     Mem {
         value: Mem,
+        player: Players,
+        modify: Mod,
+        n: Num,
+    },
+    /// Changes the custom score.
+    Score {
         player: Players,
         modify: Mod,
         n: Num,
@@ -1814,6 +1852,41 @@ fn condition(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Condition
                 location: location_or_anywhere(b, at, names)?,
             }
         }
+        "cond.commandLeast" => {
+            names.feature(FEATURE_COMMAND_MOST, at)?;
+            args(b, at, &["unit"], &["location"])?;
+            Condition::CommandLeast {
+                unit: unit_filter(have(b, "unit"), &p("unit"))?,
+                location: location_or_anywhere(b, at, names)?,
+            }
+        }
+        "cond.score" => {
+            names.feature(FEATURE_SCORE, at)?;
+            args(b, at, &["player", "cmp", "n"], &[])?;
+            Condition::Score {
+                player: who(have(b, "player"), &p("player"), false)?,
+                cmp: choice(have(b, "cmp"), &p("cmp"), &CMP)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "cond.rank" => {
+            names.feature(FEATURE_SCORE, at)?;
+            args(b, at, &["of", "rank"], &[])?;
+            const OF: [(&str, RankOf); 7] = [
+                ("kills", RankOf::Kills),
+                ("razings", RankOf::Razings),
+                ("both", RankOf::Both),
+                ("custom", RankOf::Custom),
+                ("gold", RankOf::Gold),
+                ("lumber", RankOf::Lumber),
+                ("oil", RankOf::Oil),
+            ];
+            const RANK: [(&str, bool); 2] = [("most", true), ("least", false)];
+            Condition::Rank {
+                of: choice(have(b, "of"), &p("of"), &OF)?,
+                most: choice(have(b, "rank"), &p("rank"), &RANK)?,
+            }
+        }
         "cond.kills" => {
             args(b, at, &["player", "cmp", "n", "of"], &[])?;
             const OF: [(&str, KillsOf); 3] = [
@@ -2234,6 +2307,18 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
             }
             Action::Mem {
                 value,
+                player: match b.get("player") {
+                    None => Players::Current,
+                    Some(who) => players(who, &p("player"), false)?,
+                },
+                modify: game_mod(b, at)?,
+                n: num(have(b, "n"), &p("n"), 0, INT_MAX, names)?,
+            }
+        }
+        "act.score" => {
+            names.feature(FEATURE_SCORE, at)?;
+            args(b, at, &["mod", "n"], &["player"])?;
+            Action::Score {
                 player: match b.get("player") {
                     None => Players::Current,
                     Some(who) => players(who, &p("player"), false)?,

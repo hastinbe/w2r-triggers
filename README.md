@@ -17,8 +17,8 @@ What a document may use today:
 
 | | |
 |---|---|
-| Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.timer`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.mem`, `cond.command`, `cond.commandMost`, `cond.kills`, `cond.opponents`, `cond.allied`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
-| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai`, `act.center`, `act.ping`, `act.sound`, `act.pause` |
+| Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.timer`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.mem`, `cond.command`, `cond.commandMost`, `cond.commandLeast`, `cond.kills`, `cond.score`, `cond.rank`, `cond.opponents`, `cond.allied`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai`, `act.center`, `act.ping`, `act.sound`, `act.pause`, `act.score` |
 | Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`, `Allies`, `Foes`; `Neutral` where units are counted, selected or given |
 | Numbers | a number, `{"var": ...}` for a variable's value when the block runs, or in `act.var.copy` a memory value, a count, a unit's field or a random number |
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
@@ -159,3 +159,22 @@ Not in the spec; modelled on StarCraft. `act.center`, `act.ping` and `act.sound`
 - `{"type":"act.pause"}` pauses the game for everyone, as the Pause button does but without spending
   anyone's pause. The game does not step while paused, so triggers cannot run again until a player
   presses Resume; there is no `act.unpause`.
+
+## Our own extras: scores and ranks
+
+Modelled on StarCraft's score conditions; needs `"requires": ["score"]` (`cond.commandLeast` needs
+`"commandMost"`, like Command the Most). War II keeps no "cost produced" counters, so there are no Units,
+Buildings or Total scores: the scores here are the ones the game counts.
+
+- `cond.kills` (already there) is StarCraft's Kills and Razings score: `of` is `units`, `buildings` or `both`.
+- `{"type":"act.score","player":"P1","mod":"add","n":10}` changes a **custom score** each player has
+  (starts at 0, never below 0; `mod` is `set`, `add` or `subtract`). `{"type":"cond.score","player":"P1","cmp":"atLeast","n":50}`
+  compares it. It is the trigger's own number: nothing else in the game moves it.
+- `{"type":"cond.rank","of":"kills","rank":"most"}` holds when the current player is strictly first
+  (`most`) or strictly last (`least`) among the players in the game on `of`: `kills`, `razings`, `both`,
+  `custom`, `gold`, `lumber` or `oil` (what each player holds now). A tie is false. This is StarCraft's
+  Highest/Lowest Score, Most/Least Kills and Most/Least Resources.
+- `{"type":"cond.commandLeast","unit":"men","location":1}`: the current player has fewer finished
+  matching units there than each other player in the game; a tie is false.
+
+Custom scores are not saved with a saved game (like the rest of the engine's state).

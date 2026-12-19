@@ -1880,3 +1880,99 @@ fn cue_and_pause_blocks_need_their_features_and_a_sane_sound_name() {
     assert!(with(r#","requires":["pause"]"#, r#"{"type":"act.pause"}"#).is_ok());
     assert!(with(r#","requires":["pause"]"#, r#"{"type":"act.unpause"}"#).is_err(), "the sim does not step while paused");
 }
+
+/// One cycle for player 1: whether `conditions` held, shown by the gold the action set.
+fn score_holds(g: &Fake, conditions: &str, actions: &str) -> bool {
+    // `actions` run in a first trigger, so the condition of the second sees what they did.
+    let setup = if actions.is_empty() {
+        String::new()
+    } else {
+        format!("{},", trigger(r#""P1""#, ALWAYS, actions.trim_end_matches(',')))
+    };
+    let mut e = engine(
+        &format!(r#","requires":["score","commandMost"]{VARS}"#),
+        &format!("{setup}{}", trigger(r#""P1""#, conditions, &gold("Current", "set", 1))),
+    );
+    let mut g2 = Fake::new();
+    g2.here = g.here;
+    g2.kills = g.kills;
+    g2.stores = g.stores;
+    g2.units = g.units.clone();
+    e.on_step(&mut g2, 1);
+    g2.stores[0][GOLD] == 1
+}
+
+#[test]
+fn rank_and_score_conditions_compare_players_in_the_game() {
+    let mut g = Fake::new();
+    g.here = [true, true, true, false, false, false, false, false];
+    g.kills[0] = (5, 0);
+    g.kills[1] = (3, 0);
+    g.kills[2] = (1, 2);
+    let rank = |of: &str, rank: &str| format!(r#"{{"type":"cond.rank","of":"{of}","rank":"{rank}"}}"#);
+    assert!(score_holds(&g, &rank("kills", "most"), ""));
+    assert!(!score_holds(&g, &rank("kills", "least"), ""));
+    // Player 3 has 1 unit kill and 2 razings: 3 in all, a tie with player 2 for second.
+    assert!(score_holds(&g, &rank("both", "most"), ""));
+    g.kills[0] = (3, 0);
+    assert!(!score_holds(&g, &rank("kills", "most"), ""), "a tie is not the most");
+    g.kills[0] = (0, 0);
+    assert!(score_holds(&g, &rank("kills", "least"), ""));
+    // A player who is not in the game is left out.
+    g.here[1] = false;
+    g.kills[1] = (99, 0);
+    assert!(score_holds(&g, &rank("kills", "least"), ""));
+    // The stores rank too.
+    g.stores[0][GOLD] = 50;
+    g.stores[2][GOLD] = 10;
+    assert!(score_holds(&g, &rank("gold", "most"), ""));
+    // The custom score is set by the trigger and ranked and compared.
+    let add = r#"{"type":"act.score","mod":"add","n":7},"#;
+    assert!(score_holds(&g, &rank("custom", "most"), add));
+    assert!(!score_holds(&g, &rank("custom", "most"), ""), "0 against 0 is a tie");
+    assert!(score_holds(
+        &g,
+        r#"{"type":"cond.score","player":"Current","cmp":"exactly","n":7}"#,
+        add
+    ));
+    let sub = r#"{"type":"act.score","mod":"add","n":7},{"type":"act.score","mod":"subtract","n":9},"#;
+    assert!(score_holds(
+        &g,
+        r#"{"type":"cond.score","player":"Current","cmp":"exactly","n":0}"#,
+        sub
+    ), "never below 0");
+}
+
+#[test]
+fn command_the_least_needs_fewer_than_every_other_player_in_the_game() {
+    let mut g = Fake::new();
+    g.here = [true, true, true, false, false, false, false, false];
+    g.units = vec![
+        unit(1, FOOTMAN, 0, 11, 11),
+        unit(2, FOOTMAN, 1, 12, 11),
+        unit(3, FOOTMAN, 1, 12, 12),
+        unit(4, FOOTMAN, 2, 50, 50),
+        unit(5, FOOTMAN, 2, 51, 50),
+    ];
+    let least = r#"{"type":"cond.commandLeast","unit":"men"}"#;
+    assert!(score_holds(&g, least, ""));
+    g.units.push(unit(6, FOOTMAN, 0, 13, 13));
+    assert!(!score_holds(&g, least, ""), "two each against two and two is a tie");
+}
+
+#[test]
+fn score_and_rank_blocks_need_the_score_feature() {
+    let with = |requires: &str, block: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"triggers":[{{"players":["P1"],"conditions":[{block}],"actions":[{{"type":"act.score","mod":"add","n":1}}]}}]}}"#
+        );
+        parse_document(json.as_bytes())
+    };
+    let score = r#","requires":["score"]"#;
+    let rank = r#"{"type":"cond.rank","of":"kills","rank":"most"}"#;
+    assert!(with(score, rank).is_ok());
+    assert!(with("", rank).is_err(), "no requires, no rank");
+    assert!(with(score, r#"{"type":"cond.rank","of":"score","rank":"most"}"#).is_err());
+    assert!(with(score, r#"{"type":"cond.rank","of":"kills","rank":"best"}"#).is_err());
+    assert!(with(score, r#"{"type":"cond.score","player":"P1","cmp":"atLeast","n":10}"#).is_ok());
+}
