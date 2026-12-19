@@ -44,6 +44,8 @@ struct Fake {
     shown: Option<u32>,
     cleared: Vec<(Terrain, u8, u8, u8, u8)>,
     ai: Vec<(u8, u8)>,
+    cues: Vec<String>,
+    paused: Vec<bool>,
 }
 
 impl Fake {
@@ -80,6 +82,8 @@ impl Fake {
             shown: None,
             cleared: Vec::new(),
             ai: Vec::new(),
+            cues: Vec::new(),
+            paused: Vec::new(),
         }
     }
 }
@@ -299,6 +303,18 @@ impl Game for Fake {
     fn start_ai(&mut self, player: u8, script: u8) -> bool {
         self.ai.push((player, script));
         true
+    }
+    fn center_view(&mut self, player: u8, x: u8, y: u8) {
+        self.cues.push(format!("center {player} {x},{y}"));
+    }
+    fn ping(&mut self, player: u8, x: u8, y: u8) {
+        self.cues.push(format!("ping {player} {x},{y}"));
+    }
+    fn play_sound(&mut self, player: u8, name: &str) {
+        self.cues.push(format!("sound {player} {name}"));
+    }
+    fn set_paused(&mut self, on: bool) {
+        self.paused.push(on);
     }
 }
 
@@ -1829,4 +1845,38 @@ fn ai_scripts_need_their_feature_and_a_real_script_number() {
     assert!(with("", "5").is_err(), "not asked for in requires");
     assert!(with(r#","requires":["aiScripts"]"#, "128").is_err());
     assert!(with(r#","requires":["aiScripts"]"#, r#""nothing""#).is_err());
+}
+
+#[test]
+fn cues_go_to_the_players_named_at_the_middle_of_the_location() {
+    let json = r#"{"format":"war2-triggers","gameRules":"keep","requires":["cues","pause"],
+        "locations":[{"id":1,"name":"Gate","rect":[10,20,14,30]}],
+        "triggers":[{"players":["P1"],"conditions":[{"type":"cond.always"}],"actions":[
+            {"type":"act.center","player":"P2","location":1},
+            {"type":"act.ping","player":"Current","location":1},
+            {"type":"act.sound","player":"P3","sound":"alert"},
+            {"type":"act.pause"}]}]}"#;
+    let mut e = Engine::new(parse_document(json.as_bytes()).unwrap());
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.cues, ["center 1 12,25", "ping 0 12,25", "sound 2 alert"]);
+    assert_eq!(g.paused, [true]);
+}
+
+#[test]
+fn cue_and_pause_blocks_need_their_features_and_a_sane_sound_name() {
+    let with = |requires: &str, block: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"locations":[{{"id":1,"name":"Gate","rect":[1,1,3,3]}}],"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{block}]}}]}}"#
+        );
+        parse_document(json.as_bytes())
+    };
+    let cues = r#","requires":["cues"]"#;
+    assert!(with(cues, r#"{"type":"act.sound","player":"P1","sound":"Sound/x.wav"}"#).is_ok());
+    assert!(with("", r#"{"type":"act.sound","player":"P1","sound":"alert"}"#).is_err());
+    assert!(with(cues, r#"{"type":"act.sound","player":"P1","sound":""}"#).is_err());
+    assert!(with(cues, r#"{"type":"act.center","player":"P1","location":"Nowhere"}"#).is_err());
+    assert!(with("", r#"{"type":"act.pause"}"#).is_err());
+    assert!(with(r#","requires":["pause"]"#, r#"{"type":"act.pause"}"#).is_ok());
+    assert!(with(r#","requires":["pause"]"#, r#"{"type":"act.unpause"}"#).is_err(), "the sim does not step while paused");
 }

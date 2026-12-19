@@ -326,10 +326,14 @@ pub const FEATURE_INVINCIBLE: u8 = 2;
 pub const FEATURE_COMMAND_MOST: u8 = 4;
 pub const FEATURE_TERRAIN: u8 = 8;
 pub const FEATURE_AI: u8 = 16;
+pub const FEATURE_CUES: u8 = 32;
+pub const FEATURE_PAUSE: u8 = 64;
 /// The optional features this engine runs (OPT-02).
 pub const FEATURES: u8 =
-    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN | FEATURE_AI;
-const FEATURE_NAMES: [(&str, u8); 5] = [
+    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN | FEATURE_AI | FEATURE_CUES | FEATURE_PAUSE;
+const FEATURE_NAMES: [(&str, u8); 7] = [
+    ("cues", FEATURE_CUES),
+    ("pause", FEATURE_PAUSE),
     ("aiScripts", FEATURE_AI),
     ("timer", FEATURE_TIMER),
     ("invincible", FEATURE_INVINCIBLE),
@@ -656,6 +660,25 @@ pub enum Action {
     Ai {
         player: Players,
         script: u8,
+    },
+    /// Centres the view on a location for the players named (Center View; `requires` `cues`).
+    Center {
+        player: Players,
+        location: u8,
+    },
+    /// Marks a location on the minimap for the players named (Minimap Ping; `cues`).
+    Ping {
+        player: Players,
+        location: u8,
+    },
+    /// Plays a sound for the players named (Play WAV; `cues`): a tone or a file under the game's `Data`.
+    Sound {
+        player: Players,
+        sound: String,
+    },
+    /// Pauses (`on`) or resumes the game (Pause Game and Unpause Game; `pause`).
+    Pause {
+        on: bool,
     },
 }
 
@@ -2294,6 +2317,34 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
                     int(script, &p("script"), 0, 127)? as u8
                 },
             }
+        }
+        "act.center" | "act.ping" => {
+            names.feature(FEATURE_CUES, at)?;
+            args(b, at, &["player", "location"], &[])?;
+            let player = players(have(b, "player"), &p("player"), false)?;
+            let location = location(have(b, "location"), &p("location"), names)?;
+            if kind == "act.center" {
+                Action::Center { player, location }
+            } else {
+                Action::Ping { player, location }
+            }
+        }
+        "act.sound" => {
+            names.feature(FEATURE_CUES, at)?;
+            args(b, at, &["player", "sound"], &[])?;
+            let sound = text(have(b, "sound"), &p("sound"))?;
+            if sound.is_empty() || sound.len() > 64 || !sound.bytes().all(|c| (0x20..0x7f).contains(&c)) {
+                return fault("bad_value", &p("sound"));
+            }
+            Action::Sound {
+                player: players(have(b, "player"), &p("player"), false)?,
+                sound: sound.to_owned(),
+            }
+        }
+        "act.pause" => {
+            names.feature(FEATURE_PAUSE, at)?;
+            args(b, at, &[], &[])?;
+            Action::Pause { on: true }
         }
         k if LATER_ACTIONS.contains(&k) => return fault("unsupported", &p("type")),
         _ => return fault("unknown_block", &p("type")),

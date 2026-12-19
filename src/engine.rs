@@ -163,6 +163,14 @@ pub trait Game {
     /// Starts the game's AI script `script` for a computer player. False when the player is not
     /// a computer or the game has no such script.
     fn start_ai(&mut self, player: u8, script: u8) -> bool;
+    /// Centres the view of the machine whose local player is `player` on a tile (a local action).
+    fn center_view(&mut self, player: u8, x: u8, y: u8);
+    /// Marks a tile on the minimap of the machine whose local player is `player` (a local action).
+    fn ping(&mut self, player: u8, x: u8, y: u8);
+    /// Plays a sound on the machine whose local player is `player` (a local action).
+    fn play_sound(&mut self, player: u8, name: &str);
+    /// Pauses or resumes the game on every machine at once.
+    fn set_paused(&mut self, on: bool);
 }
 
 /// A location as the match has it: `act.location` can move one off the map (LOC-03).
@@ -1329,6 +1337,24 @@ impl Engine {
                     game.set_allowed(p, what, id, allow);
                 }
             }
+            Action::Center { player, location } | Action::Ping { player, location } => {
+                if let Some((l, t, r, b)) = self.tiles(game, location) {
+                    let (x, y) = (((u16::from(l) + u16::from(r)) / 2) as u8, ((u16::from(t) + u16::from(b)) / 2) as u8);
+                    for p in self.players(game, current, player) {
+                        if matches!(*action, Action::Center { .. }) {
+                            game.center_view(p, x, y);
+                        } else {
+                            game.ping(p, x, y);
+                        }
+                    }
+                }
+            }
+            Action::Sound { player, ref sound } => {
+                for p in self.players(game, current, player) {
+                    game.play_sound(p, &sound);
+                }
+            }
+            Action::Pause { on } => game.set_paused(on),
             Action::Ai { player, script } => {
                 for p in self.players(game, current, player) {
                     game.start_ai(p, script);

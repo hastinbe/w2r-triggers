@@ -197,6 +197,16 @@ struct Addresses {
     ai_id: usize,
     ai_state: usize,
     ai_bin: usize,
+    /// i32 camera x then y; u16 view width and height in pixels; the game's clamp; the pause flag byte; the
+    /// post-effect setter and the pause button refresh; the interface redraw flag.
+    camera: usize,
+    view_w: usize,
+    view_h: usize,
+    clamp_camera: usize,
+    pause_flags: usize,
+    set_post_effect: usize,
+    refresh_pause: usize,
+    redraw: usize,
     /// u32: the synced random seed.
     seed: usize,
     /// The pointer to the function that applies the game's own victory and defeat rules.
@@ -308,6 +318,14 @@ impl Addresses {
             ai_id: get("AiScriptId")?,
             ai_state: get("AiScriptState")?,
             ai_bin: get("AiScriptBin")?,
+            camera: get("CameraScrollX")?,
+            view_w: get("ViewportWidth")?,
+            view_h: get("ViewportHeight")?,
+            clamp_camera: get("ClampCamera")?,
+            pause_flags: get("MatchPauseFlags")?,
+            set_post_effect: get("SetPostEffect")?,
+            refresh_pause: get("RefreshPauseButtons")?,
+            redraw: get("UiRedrawFlag")?,
             result: get("PlayerMatchResult")?,
             seed: get("GameSeed")?,
             victory_fn: get("VictoryFn")?,
@@ -1314,6 +1332,76 @@ impl Game for Live {
 
     fn timer(&mut self, ticks: Option<u32>) {
         show_timer(ticks);
+    }
+
+    fn center_view(&mut self, player: u8, x: u8, y: u8) {
+        if player != self.local {
+            return;
+        }
+        // SAFETY: the game's camera and view size, written on the main thread inside the step as the
+        // control group bar does; the game's own clamp keeps the view on the map. The camera is local
+        // to this machine and takes no part in the simulation.
+        unsafe {
+            let w = i32::from(core::ptr::read_unaligned(self.a.view_w as *const u16));
+            let h = i32::from(core::ptr::read_unaligned(self.a.view_h as *const u16));
+            core::ptr::write_unaligned(self.a.camera as *mut i32, i32::from(x) * 32 + 16 - w / 2);
+            core::ptr::write_unaligned((self.a.camera + 4) as *mut i32, i32::from(y) * 32 + 16 - h / 2);
+            core::mem::transmute::<usize, unsafe extern "C" fn()>(self.a.clamp_camera)();
+        }
+    }
+
+    fn ping(&mut self, player: u8, x: u8, y: u8) {
+        if player != self.local {
+            return;
+        }
+        let host = HOST.load(Ordering::Acquire);
+        if host.is_null() {
+            return;
+        }
+        // SAFETY: the host table, valid while the plugin is loaded.
+        let host = unsafe { &*host };
+        if host.struct_size >= W2R_HOST_CUES_SIZE {
+            unsafe { (host.minimap_ping)(host.token, u32::from(x), u32::from(y)) };
+        }
+    }
+
+    fn play_sound(&mut self, player: u8, name: &str) {
+        if player != self.local {
+            return;
+        }
+        let host = HOST.load(Ordering::Acquire);
+        if host.is_null() {
+            return;
+        }
+        let host = unsafe { &*host };
+        if host.struct_size >= W2R_HOST_CUES_SIZE {
+            let status = unsafe { (host.sound_play)(host.token, s(name)) };
+            if status != W2R_OK {
+                log(host, W2R_LOG_WARN, &format!("sound {name:?} not played ({status})"));
+            }
+        }
+    }
+
+    fn set_paused(&mut self, on: bool) {
+        let host = HOST.load(Ordering::Acquire);
+        if !host.is_null() {
+            // SAFETY: the host table, valid while the plugin is loaded.
+            log(unsafe { &*host }, W2R_LOG_INFO, if on { "game paused by a trigger" } else { "game resumed by a trigger" });
+        }
+        // SAFETY: what the game's own pause and resume handlers do to the flag, the post effect (the grey
+        // picture) and the buttons, without their message and without spending a player's pause. Every
+        // machine runs this at the same step, as every machine runs the game's command at the same turn.
+        unsafe {
+            let flags = self.a.pause_flags as *mut u8;
+            if (core::ptr::read_volatile(flags) & 1 != 0) == on {
+                return;
+            }
+            let now = core::ptr::read_volatile(flags);
+            core::ptr::write_volatile(flags, if on { now | 1 } else { now & 0xfe });
+            core::ptr::write_volatile(self.a.redraw as *mut u8, 1);
+            core::mem::transmute::<usize, unsafe extern "C" fn(i32)>(self.a.set_post_effect)(i32::from(on));
+            core::mem::transmute::<usize, unsafe extern "C" fn()>(self.a.refresh_pause)();
+        }
     }
 
     fn start_ai(&mut self, player: u8, script: u8) -> bool {

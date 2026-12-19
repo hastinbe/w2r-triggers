@@ -18,11 +18,11 @@ What a document may use today:
 | | |
 |---|---|
 | Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.timer`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.mem`, `cond.command`, `cond.commandMost`, `cond.kills`, `cond.opponents`, `cond.allied`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
-| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai`, `act.center`, `act.ping`, `act.sound`, `act.pause` |
 | Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`, `Allies`, `Foes`; `Neutral` where units are counted, selected or given |
 | Numbers | a number, `{"var": ...}` for a variable's value when the block runs, or in `act.var.copy` a memory value, a count, a unit's field or a random number |
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
-| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
+| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
 One block of the spec is refused when the map loads, with the code `unsupported` and a JSON
 pointer to it, so a map never half-works: `act.ai`.
@@ -144,3 +144,18 @@ AI scripts: a number 0 to 127 (the shipped ones are 0 to 0x52), or `landAttack` 
 `sea` (0x19), `air` (0x1a). The player's script state is reset and the script starts from its first
 instruction. It does nothing for a human player or an empty slot. There is no "at location" form:
 the game's scripts take no location.
+
+## Our own extras: Center View, Minimap Ping, Play Sound, Pause Game
+
+Not in the spec; modelled on StarCraft. `act.center`, `act.ping` and `act.sound` need
+`"requires": ["cues"]`; `act.pause` needs `"requires": ["pause"]`. Needs core 2.324.0.
+
+- `{"type":"act.center","player":"Humans","location":1}` moves the view of those players onto the middle
+  of the location. `act.ping` marks the same spot on their minimap and map, with the ping's tone, and
+  does nothing for an observer or with pings switched off. Both act on each player's own machine only.
+- `{"type":"act.sound","player":"All","sound":"alert"}` plays `alert`, `chime` or `blip` (the mod's tones)
+  or a `.wav` under the game's `Data` folder, such as `"Sound/horn.wav"` (relative, 64 bytes at most, no
+  `..`). A map cannot carry its own sound file.
+- `{"type":"act.pause"}` pauses the game for everyone, as the Pause button does but without spending
+  anyone's pause. The game does not step while paused, so triggers cannot run again until a player
+  presses Resume; there is no `act.unpause`.
