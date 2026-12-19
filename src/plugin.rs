@@ -144,6 +144,9 @@ const ORDER_STOP: u8 = 2;
 const ORDER_IS_SPELL: u32 = 0x20000;
 /// The unit types that hold a resource: the two oil platforms, the gold mine, the oil patch.
 const KINDS_WITH_RESOURCE: [u8; 4] = [86, 87, 92, 93];
+/// The oil patch, and the two oil platforms (human, orc).
+const OIL_PATCH: u8 = 93;
+const OIL_PLATFORMS: [u8; 2] = [86, 87];
 /// A tile's kind: a forest tile, one a worker is chopping, a rock tile. Open ground holds its
 /// pathing region instead: a value with `KIND_REGION` set, below `KIND_MARKS`.
 const KIND_TREE: u16 = 0xFFFE;
@@ -498,6 +501,33 @@ impl Live {
         (state & STATE_GONE == 0).then_some(record)
     }
 
+    /// The living oil patch nearest the tile, within the placing radius: its slot, tile and what is
+    /// left in it.
+    fn nearest_oil_patch(&self, x: u8, y: u8) -> Option<(u16, u8, u8, u16)> {
+        let (base, count) = self.unit_array();
+        let mut best: Option<(i32, u16, u8, u8, u16)> = None;
+        for slot in 0..count as u16 {
+            let Some(record) = self.record(slot) else { continue };
+            // SAFETY: a record inside the game's unit array.
+            let (kind, tx, ty, loads) = unsafe {
+                (
+                    core::ptr::read_volatile((record + UNIT_KIND) as *const u8),
+                    core::ptr::read_unaligned((record + UNIT_TILE_X) as *const i16),
+                    core::ptr::read_unaligned((record + UNIT_TILE_Y) as *const i16),
+                    core::ptr::read_unaligned((record + UNIT_LOADS) as *const u16),
+                )
+            };
+            if kind != OIL_PATCH || tx < 0 || ty < 0 || base == 0 {
+                continue;
+            }
+            let d = (i32::from(tx) - i32::from(x)).abs().max((i32::from(ty) - i32::from(y)).abs());
+            if d <= PLACE_RADIUS && best.map_or(true, |b| d < b.0) {
+                best = Some((d, slot, tx as u8, ty as u8, loads));
+            }
+        }
+        best.map(|(_, slot, tx, ty, loads)| (slot, tx, ty, loads))
+    }
+
     /// The slot of a unit record the game returned.
     fn slot_of(&self, record: *mut c_void) -> Option<u16> {
         let (base, count) = self.unit_array();
@@ -671,9 +701,21 @@ impl Game for Live {
         }
         let flags = self.kind_flags(kind);
         if flags & KIND_BUILDING != 0 {
-            // A building that stands on a resource (an oil platform) is not made yet.
+            // An oil platform stands on the patch: as the game does when one is built, the patch goes
+            // away unseen and the platform takes its place with what was left in it.
             if flags & KIND_ON_RESOURCE != 0 {
-                return None;
+                if !OIL_PLATFORMS.contains(&kind) {
+                    return None;
+                }
+                let (patch, px, py, loads) = self.nearest_oil_patch(x, y)?;
+                self.remove(patch);
+                let unit = self.create_building(px, py, kind, owner);
+                let slot = self.slot_of(unit)?;
+                if let Some(record) = self.record(slot) {
+                    // SAFETY: the new platform's record, on the main thread inside the step.
+                    unsafe { core::ptr::write_unaligned((record + UNIT_LOADS) as *mut u16, loads) };
+                }
+                return Some(slot);
             }
             let unit = self.create_building(x, y, kind, owner);
             return self.slot_of(unit);
@@ -1175,12 +1217,24 @@ impl Game for Live {
             let flags = self.kind_flags(kind);
             flags & KIND_BUILDING != 0 || flags & KIND_MOBILE == 0
         };
-        if state & STATE_NO_ORDERS != 0
-            || from >= UNIT_KINDS
-            || fixed(from)
-            || fixed(kind)
-            || class(from) != class(kind)
-        {
+        // A building becomes another building of the same footprint (a town hall to a keep) when it
+        // is finished and not a resource; a man becomes a man that moves the same way.
+        let building = |kind: u8| {
+            let flags = self.kind_flags(kind);
+            flags & KIND_BUILDING != 0 && flags & KIND_ON_RESOURCE == 0
+        };
+        let same_size = |a: u8, b: u8| unsafe {
+            core::ptr::read_unaligned((self.a.footprint + usize::from(a) * 4) as *const u32)
+                == core::ptr::read_unaligned((self.a.footprint + usize::from(b) * 4) as *const u32)
+        };
+        if from >= UNIT_KINDS || state & STATE_GONE != 0 {
+            return false;
+        }
+        if building(from) || building(kind) {
+            if !(building(from) && building(kind) && from != kind && state & STATE_FINISHED != 0 && state & STATE_NO_ORDERS == 0 && same_size(from, kind)) {
+                return false;
+            }
+        } else if state & STATE_NO_ORDERS != 0 || fixed(from) || fixed(kind) || class(from) != class(kind) {
             return false;
         }
         // As the game does it: out of the count tables as the old type, the type changed, back

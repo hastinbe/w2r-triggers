@@ -50,8 +50,9 @@ Units, as this version does them:
   not. It leaves out a unit that is inside a transport or a building.
 - `act.create` places men with the game's own routine for a trained unit: the free tile nearest the
   location's centre, within 12 tiles. A building is made finished on the nearest place where its
-  whole footprint fits. Fewer are made when there is no room. A building that stands on a resource
-  (an oil platform) is not made yet.
+  whole footprint fits. Fewer are made when there is no room. An oil platform takes the place of the
+  nearest oil patch (within 12 tiles of the location's centre) and keeps what was left in it; with no
+  patch near, none is made.
 - `act.remove` hides the unit and then uses the game's own kill: no body, no rubble, no sound.
 - `act.move` puts a man on the free tile nearest the location's centre where its kind can stand,
   within 12 tiles, and it stops there. A building stays where it is.
@@ -87,7 +88,8 @@ The rest, as this version does it:
   when a worker takes its last load.
 - `act.transform` uses the routine research uses to turn every archer into a ranger. It changes a
   man into another man that moves the same way (land to land, air to air) and keeps the share of
-  hit points. Any other pair is left as it is; buildings are not transformed yet.
+  hit points. A finished building becomes another building of the same size (a town hall to a keep,
+  a keep to a castle) in the same way. Any other pair is left as it is.
 - `act.alliance` writes the game's alliance table and brings the colours on the minimap up to date.
   `act.vision` writes the game's shared-vision bits. `act.reveal` lifts the fog once: the place is
   explored, and the game darkens it again when no unit sees it.
