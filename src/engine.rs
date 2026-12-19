@@ -65,6 +65,17 @@ pub struct UnitKind {
     pub resource: bool,
 }
 
+/// A briefing with its variables printed: what the host shows (BRF-01).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BriefingWords {
+    pub title: String,
+    pub text: String,
+    /// The objectives, one line each (up to `MAX_OBJECTIVES`).
+    pub objectives: Vec<String>,
+    /// 0 human, 1 orc, 2 humanExpansion, 3 orcExpansion.
+    pub background: u8,
+}
+
 /// What the engine needs from the game. Players are 0 to 7.
 pub trait Game {
     /// UV-03: the slot of the unit the game made for the map's `UNIT` entry with this index, if
@@ -100,7 +111,7 @@ pub trait Game {
     /// Shows a briefing for `player` (BRF-02): a local action that changes no game state. In single
     /// player the host pauses the match until the player continues; in a networked match it shows
     /// a skippable panel over the running match. `background` is 0 to 3.
-    fn briefing(&mut self, player: u8, title: &str, text: &str, background: u8);
+    fn briefing(&mut self, player: u8, words: &BriefingWords);
     /// The map to start after a victory (NXT-01); an empty name takes it back.
     fn next_scenario(&mut self, file: &str);
     /// The map's width and height in tiles.
@@ -826,16 +837,21 @@ impl Engine {
 
     /// BRF-02: the document's own briefing as (title, text, background), with the variables at
     /// their starting values and per-player ones as player 1 has them; `None` without one.
-    pub fn opening_briefing(&self) -> Option<(String, String, u8)> {
+    pub fn opening_briefing(&self) -> Option<BriefingWords> {
         let b = self.doc.briefing.as_ref()?;
         Some(self.briefing_words(0, b))
     }
 
-    fn briefing_words(&self, current: u8, b: &crate::doc::Briefing) -> (String, String, u8) {
+    fn briefing_words(&self, current: u8, b: &crate::doc::Briefing) -> BriefingWords {
         let mut title = self.print_to(current, &b.title, crate::doc::MAX_TEXT);
         title.truncate(crate::doc::MAX_BRIEFING_TITLE);
         let text = self.print_to(current, &b.text, crate::doc::MAX_BRIEFING_TEXT);
-        (title, text, b.background)
+        let objectives = b
+            .objectives
+            .iter()
+            .map(|o| self.print_to(current, o, crate::doc::MAX_OBJECTIVE))
+            .collect();
+        BriefingWords { title, text, objectives, background: b.background }
     }
 
     /// TXT-01: the text with each variable printed in decimal, cut at 199 bytes.
@@ -926,8 +942,8 @@ impl Engine {
                 // (the game checks `player` against its local player). Nothing of the game's state
                 // changes, so the machines stay in step.
                 if game.is_human(current) {
-                    let (title, text, background) = self.briefing_words(current, b);
-                    game.briefing(current, &title, &text, background);
+                    let words = self.briefing_words(current, b);
+                    game.briefing(current, &words);
                 }
             }
             Action::NextScenario(ref file) => game.next_scenario(file),

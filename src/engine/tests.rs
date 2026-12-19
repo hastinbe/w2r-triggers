@@ -14,6 +14,7 @@ struct Fake {
     placed: Vec<Option<u16>>,
     /// Briefings shown as (title, text, background), and the next scenario last named.
     briefings: Vec<(String, String, u8)>,
+    objectives: Vec<Vec<String>>,
     next: String,
     /// How many more units there is room to create.
     room: usize,
@@ -59,6 +60,7 @@ impl Fake {
             units: Vec::new(),
             placed: Vec::new(),
             briefings: Vec::new(),
+            objectives: Vec::new(),
             next: String::new(),
             room: usize::MAX,
             created: Vec::new(),
@@ -110,9 +112,13 @@ fn unit(slot: u16, kind: u8, owner: u8, x: u8, y: u8) -> Unit {
 }
 
 impl Game for Fake {
-    fn briefing(&mut self, _player: u8, title: &str, text: &str, background: u8) {
-        self.briefings
-            .push((title.to_owned(), text.to_owned(), background));
+    fn briefing(&mut self, _player: u8, words: &BriefingWords) {
+        self.briefings.push((
+            words.title.clone(),
+            words.text.clone(),
+            words.background,
+        ));
+        self.objectives.push(words.objectives.clone());
     }
     fn next_scenario(&mut self, file: &str) {
         self.next = file.to_owned();
@@ -1751,20 +1757,21 @@ fn briefings_and_the_next_scenario() {
     let mut g = Fake::new();
     let mut e = engine(
         r#","vars":[{"name":"wave","initial":3},{"name":"score","scope":"player","initial":7}],
-            "briefing":{"title":"Dawn {wave}","text":"Hold the bridge.\nScore {score}.","background":"orc"}"#,
+            "briefing":{"title":"Dawn {wave}","text":"Hold the bridge.\nScore {score}.","background":"orc","objectives":["Hold the bridge","Keep {score} footmen alive"]}"#,
         r#"{"players":["P1"],"conditions":[{"type":"cond.always"}],
-            "actions":[{"type":"act.briefing","title":"Wave {wave}","text":"Second\nbriefing","background":"humanExpansion"},
+            "actions":[{"type":"act.briefing","title":"Wave {wave}","text":"Second\nbriefing","background":"humanExpansion","objectives":["Wave {wave}"]},
                        {"type":"act.nextScenario","map":"Two.pud"}]},
            {"players":["P3"],"conditions":[{"type":"cond.always"}],
             "actions":[{"type":"act.briefing","text":"Not for a computer","background":"human"}]}"#,
     );
     assert_eq!(
         e.opening_briefing(),
-        Some((
-            "Dawn 3".to_owned(),
-            "Hold the bridge.\nScore 7.".to_owned(),
-            1
-        ))
+        Some(BriefingWords {
+            title: "Dawn 3".to_owned(),
+            text: "Hold the bridge.\nScore 7.".to_owned(),
+            objectives: vec!["Hold the bridge".to_owned(), "Keep 7 footmen alive".to_owned()],
+            background: 1,
+        })
     );
     e.on_step(&mut g, 1);
     // P1 is a person; P3 is not, and sees nothing.
@@ -1772,5 +1779,21 @@ fn briefings_and_the_next_scenario() {
         g.briefings,
         [("Wave 3".to_owned(), "Second\nbriefing".to_owned(), 2)]
     );
+    assert_eq!(g.objectives, [vec!["Wave 3".to_owned()]]);
     assert_eq!(g.next, "Two.pud");
+}
+
+#[test]
+fn too_many_or_too_long_objectives_are_refused() {
+    let one = |objectives: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep","briefing":{{"text":"x","background":"human","objectives":{objectives}}},"triggers":[{{"players":["All"],"conditions":[{{"type":"cond.never"}}],"actions":[]}}]}}"#
+        );
+        parse_document(json.as_bytes()).map(|_| ()).map_err(|f| f.code)
+    };
+    assert_eq!(one(r#"["a","b"]"#), Ok(()));
+    assert_eq!(one(r#"["a","a","a","a","a","a","a","a","a"]"#), Err("too_many"));
+    assert_eq!(one(&format!(r#"["{}"]"#, "x".repeat(121))), Err("bad_value"));
+    assert_eq!(one(r#"[1]"#), Err("bad_type"));
+    assert_eq!(one(r#""a""#), Err("bad_type"));
 }

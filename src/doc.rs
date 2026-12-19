@@ -18,6 +18,9 @@ pub const MAX_TEXT: usize = 199;
 /// The longest briefing text (BRF-01), and the longest briefing title the host shows.
 pub const MAX_BRIEFING_TEXT: usize = 2000;
 pub const MAX_BRIEFING_TITLE: usize = 64;
+/// The most objectives a briefing lists, and the longest one.
+pub const MAX_OBJECTIVES: usize = 8;
+pub const MAX_OBJECTIVE: usize = 120;
 /// The longest next scenario file name (NXT-01).
 pub const MAX_SCENARIO_FILE: usize = 64;
 
@@ -28,6 +31,8 @@ pub struct Briefing {
     pub text: Vec<TextPart>,
     /// 0 human, 1 orc, 2 humanExpansion, 3 orcExpansion.
     pub background: u8,
+    /// The objectives listed beside the text: up to `MAX_OBJECTIVES` short lines (BRF-01).
+    pub objectives: Vec<Vec<TextPart>>,
 }
 
 /// Why a document is refused: a validation code (VAL-01) and a JSON pointer to the place.
@@ -811,11 +816,11 @@ fn briefing_block(b: &Value, at: &str, names: &Names, top: bool) -> Result<Brief
         keys(
             b,
             at,
-            &["title", "text", "background"],
+            &["title", "text", "background", "objectives"],
             &["text", "background"],
         )?;
     } else {
-        args(b, at, &["text", "background"], &["title"])?;
+        args(b, at, &["text", "background"], &["title", "objectives"])?;
     }
     Ok(Briefing {
         title: match b.get("title") {
@@ -824,6 +829,10 @@ fn briefing_block(b: &Value, at: &str, names: &Names, top: bool) -> Result<Brief
         },
         text: template_limit(have(b, "text"), &p("text"), names, true, MAX_BRIEFING_TEXT)?,
         background: choice(have(b, "background"), &p("background"), &BACKGROUNDS)?,
+        objectives: match b.get("objectives") {
+            None => Vec::new(),
+            Some(v) => objective_list(v, &p("objectives"), names)?,
+        },
     })
 }
 
@@ -2274,3 +2283,19 @@ const _: () = assert!(INT_MIN == i32::MIN as i64);
 
 #[cfg(test)]
 mod tests;
+
+/// BRF-01: a briefing's objectives, up to `MAX_OBJECTIVES` lines of text (variables allowed), each
+/// at most `MAX_OBJECTIVE` bytes once printed.
+fn objective_list(v: &Value, at: &str, names: &Names) -> Result<Vec<Vec<TextPart>>, Fault> {
+    let Some(items) = v.as_array() else {
+        return fault("bad_type", at);
+    };
+    if items.len() > MAX_OBJECTIVES {
+        return fault("too_many", at);
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| template_limit(item, &format!("{at}/{i}"), names, false, MAX_OBJECTIVE))
+        .collect()
+}

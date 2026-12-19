@@ -34,7 +34,7 @@ use w2r_abi::*;
 
 use crate::doc::{self, Allow, Mem, Terrain};
 use crate::engine::{
-    CARGO_GOLD, CARGO_LUMBER, CARGO_NONE, CARGO_OIL, Engine, Game, Unit, UnitKind,
+    BriefingWords, CARGO_GOLD, CARGO_LUMBER, CARGO_NONE, CARGO_OIL, Engine, Game, Unit, UnitKind,
 };
 
 static HOST: AtomicPtr<W2rHost> = AtomicPtr::new(core::ptr::null_mut());
@@ -956,13 +956,13 @@ impl Game for Live {
         };
     }
 
-    fn briefing(&mut self, player: u8, title: &str, text: &str, background: u8) {
+    fn briefing(&mut self, player: u8, words: &BriefingWords) {
         // BRF-02: only on the machine whose local player the briefing is for. In a networked
         // match the host shows it over the match without a pause (a skippable panel).
         if player != self.local {
             return;
         }
-        show_briefing(title, text, background);
+        show_briefing(words);
     }
 
     fn next_scenario(&mut self, file: &str) {
@@ -1518,8 +1518,8 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
             }
             let engine = Engine::new(document);
             // BRF-02: the map's own briefing, before the first step.
-            if let Some((title, text, background)) = engine.opening_briefing() {
-                show_briefing(&title, &text, background);
+            if let Some(words) = engine.opening_briefing() {
+                show_briefing(&words);
             }
             *slot = Some(engine);
             MAP_UP.store(true, Ordering::Release);
@@ -1539,12 +1539,14 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
 /// BRF-02: asks the host to show a briefing and hold the game until the player continues. The host
 /// shows nothing in a networked match or over a recording, and an older host has no briefing; the
 /// game goes on either way.
-fn show_briefing(title: &str, text: &str, background: u8) {
+fn show_briefing(words: &BriefingWords) {
     let Some(host) = (unsafe { HOST.load(Ordering::Acquire).as_ref() }) else {
         return;
     };
-    if host.struct_size >= W2R_HOST_BRIEFING_SIZE && !text.is_empty() {
-        unsafe { (host.briefing_show)(host.token, s(title), s(text), u32::from(background)) };
+    if host.struct_size >= W2R_HOST_BRIEFING_SIZE && !words.text.is_empty() {
+        let list = words.objectives.join("\n");
+        unsafe { (host.briefing_objectives_set)(host.token, s(&list)) };
+        unsafe { (host.briefing_show)(host.token, s(&words.title), s(&words.text), u32::from(words.background)) };
     }
 }
 
