@@ -14,8 +14,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # The SDK branch with the draft map-section and step events (ABI 1.11.0).
-w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "2c988db" }
-w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "2c988db" }
+w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "51ed5e2" }
+w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "51ed5e2" }
 
 [lints.clippy]
 # Exports and callbacks are called by the host; the ABI header documents the contract.

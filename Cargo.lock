@@ -5,10 +5,12 @@ version = 4
 [[package]]
 name = "w2r-abi"
 version = "1.11.0"
+source = "git+https://github.com/hastinbe/w2r-sdk?rev=51ed5e2#51ed5e28d24631cf22b06f797a1ce2f2fd6ab191"
 
 [[package]]
 name = "w2r-formats"
 version = "1.3.0"
+source = "git+https://github.com/hastinbe/w2r-sdk?rev=51ed5e2#51ed5e28d24631cf22b06f797a1ce2f2fd6ab191"
 
 [[package]]
 name = "w2r-triggers"
