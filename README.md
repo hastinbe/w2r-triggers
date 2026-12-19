@@ -18,11 +18,11 @@ What a document may use today:
 | | |
 |---|---|
 | Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.timer`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.mem`, `cond.command`, `cond.commandMost`, `cond.kills`, `cond.opponents`, `cond.allied`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
-| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai` |
 | Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`, `Allies`, `Foes`; `Neutral` where units are counted, selected or given |
 | Numbers | a number, `{"var": ...}` for a variable's value when the block runs, or in `act.var.copy` a memory value, a count, a unit's field or a random number |
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
-| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
+| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
 One block of the spec is refused when the map loads, with the code `unsupported` and a JSON
 pointer to it, so a map never half-works: `act.ai`.
@@ -135,3 +135,12 @@ is a draft and not in a released loader yet, so it cannot be installed from the 
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+## Our own extra: `act.ai` (Run AI Script)
+
+Not in the spec; modelled on StarCraft's *Run AI Script*. Needs `"requires": ["aiScripts"]`.
+`{"type":"act.ai","player":"P2","script":"passive"}` restarts a computer player on one of the game's
+AI scripts: a number 0 to 127 (the shipped ones are 0 to 0x52), or `landAttack` (0), `passive` (1),
+`sea` (0x19), `air` (0x1a). The player's script state is reset and the script starts from its first
+instruction. It does nothing for a human player or an empty slot. There is no "at location" form:
+the game's scripts take no location.

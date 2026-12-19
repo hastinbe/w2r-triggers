@@ -325,10 +325,12 @@ pub const FEATURE_TIMER: u8 = 1;
 pub const FEATURE_INVINCIBLE: u8 = 2;
 pub const FEATURE_COMMAND_MOST: u8 = 4;
 pub const FEATURE_TERRAIN: u8 = 8;
+pub const FEATURE_AI: u8 = 16;
 /// The optional features this engine runs (OPT-02).
 pub const FEATURES: u8 =
-    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN;
-const FEATURE_NAMES: [(&str, u8); 4] = [
+    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN | FEATURE_AI;
+const FEATURE_NAMES: [(&str, u8); 5] = [
+    ("aiScripts", FEATURE_AI),
     ("timer", FEATURE_TIMER),
     ("invincible", FEATURE_INVINCIBLE),
     ("commandMost", FEATURE_COMMAND_MOST),
@@ -650,6 +652,11 @@ pub enum Action {
         location: u8,
         remove: Terrain,
     },
+    /// Starts a computer player on one of the game's AI scripts (an extension; `requires` `aiScripts`).
+    Ai {
+        player: Players,
+        script: u8,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -681,7 +688,10 @@ pub struct Document {
 }
 
 /// Blocks the spec defines and this version does not run.
-const LATER_ACTIONS: [&str; 1] = ["act.ai"];
+const LATER_ACTIONS: [&str; 0] = [];
+
+/// The game's AI scripts by the names the stock ones go by (`Rez\ai.bin`: 0 to 127; 0x20 to 0x52 are the campaign's).
+const AI_SCRIPTS: [(&str, u8); 4] = [("landAttack", 0), ("passive", 1), ("sea", 0x19), ("air", 0x1a)];
 
 /// The `TRIG` section's body: the 12-byte header (spec §4.2) and the document after it.
 pub fn parse_section(body: &[u8]) -> Result<Document, Fault> {
@@ -2270,6 +2280,19 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
             Action::Terrain {
                 location: location(have(b, "location"), &p("location"), names)?,
                 remove: choice(have(b, "remove"), &p("remove"), &REMOVE)?,
+            }
+        }
+        "act.ai" => {
+            names.feature(FEATURE_AI, at)?;
+            args(b, at, &["player", "script"], &[])?;
+            let script = have(b, "script");
+            Action::Ai {
+                player: players(have(b, "player"), &p("player"), false)?,
+                script: if script.as_str().is_some() {
+                    choice(script, &p("script"), &AI_SCRIPTS)?
+                } else {
+                    int(script, &p("script"), 0, 127)? as u8
+                },
             }
         }
         k if LATER_ACTIONS.contains(&k) => return fault("unsupported", &p("type")),

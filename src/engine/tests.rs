@@ -43,6 +43,7 @@ struct Fake {
     /// What the countdown display was last told.
     shown: Option<u32>,
     cleared: Vec<(Terrain, u8, u8, u8, u8)>,
+    ai: Vec<(u8, u8)>,
 }
 
 impl Fake {
@@ -78,6 +79,7 @@ impl Fake {
             invincible: Vec::new(),
             shown: None,
             cleared: Vec::new(),
+            ai: Vec::new(),
         }
     }
 }
@@ -293,6 +295,10 @@ impl Game for Fake {
     }
     fn clear_terrain(&mut self, what: Terrain, left: u8, top: u8, right: u8, bottom: u8) {
         self.cleared.push((what, left, top, right, bottom));
+    }
+    fn start_ai(&mut self, player: u8, script: u8) -> bool {
+        self.ai.push((player, script));
+        true
     }
 }
 
@@ -1796,4 +1802,31 @@ fn too_many_or_too_long_objectives_are_refused() {
     assert_eq!(one(&format!(r#"["{}"]"#, "x".repeat(121))), Err("bad_value"));
     assert_eq!(one(r#"[1]"#), Err("bad_type"));
     assert_eq!(one(r#""a""#), Err("bad_type"));
+}
+
+#[test]
+fn ai_scripts_start_by_number_or_name_for_the_players_named() {
+    let json = r#"{"format":"war2-triggers","gameRules":"keep","requires":["aiScripts"],"triggers":[
+        {"players":["P1"],"conditions":[{"type":"cond.always"}],"actions":[
+            {"type":"act.ai","player":"P2","script":"sea"},
+            {"type":"act.ai","player":"P3","script":33},
+            {"type":"act.ai","player":"Current","script":"passive"}]}]}"#;
+    let mut e = Engine::new(parse_document(json.as_bytes()).unwrap());
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.ai, [(1, 0x19), (2, 33), (0, 1)]);
+}
+
+#[test]
+fn ai_scripts_need_their_feature_and_a_real_script_number() {
+    let with = |requires: &str, script: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{{"type":"act.ai","player":"P2","script":{script}}}]}}]}}"#
+        );
+        parse_document(json.as_bytes())
+    };
+    assert!(with(r#","requires":["aiScripts"]"#, "5").is_ok());
+    assert!(with("", "5").is_err(), "not asked for in requires");
+    assert!(with(r#","requires":["aiScripts"]"#, "128").is_err());
+    assert!(with(r#","requires":["aiScripts"]"#, r#""nothing""#).is_err());
 }

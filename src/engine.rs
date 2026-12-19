@@ -160,6 +160,9 @@ pub trait Game {
     fn timer(&mut self, ticks: Option<u32>);
     /// Clears the trees, rocks or walls in the tiles `left..right`, `top..bottom`.
     fn clear_terrain(&mut self, what: Terrain, left: u8, top: u8, right: u8, bottom: u8);
+    /// Starts the game's AI script `script` for a computer player. False when the player is not
+    /// a computer or the game has no such script.
+    fn start_ai(&mut self, player: u8, script: u8) -> bool;
 }
 
 /// A location as the match has it: `act.location` can move one off the map (LOC-03).
@@ -1324,6 +1327,11 @@ impl Engine {
             } => {
                 for p in self.players(game, current, player) {
                     game.set_allowed(p, what, id, allow);
+                }
+            }
+            Action::Ai { player, script } => {
+                for p in self.players(game, current, player) {
+                    game.start_ai(p, script);
                 }
             }
             Action::Terrain { location, remove } => {

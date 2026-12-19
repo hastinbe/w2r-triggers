@@ -192,6 +192,11 @@ struct Addresses {
     owner: usize,
     /// u8 for each player: 0 while playing, else the match result.
     result: usize,
+    /// u8 for each player: the AI script number; one 0x30-byte state block for each player; the loaded
+    /// `ai.bin` (a pointer to its image).
+    ai_id: usize,
+    ai_state: usize,
+    ai_bin: usize,
     /// u32: the synced random seed.
     seed: usize,
     /// The pointer to the function that applies the game's own victory and defeat rules.
@@ -300,6 +305,9 @@ impl Addresses {
         Ok(Addresses {
             stores: [get("PlayerGold")?, get("PlayerLumber")?, get("PlayerOil")?],
             owner: get("PlayerOwner")?,
+            ai_id: get("AiScriptId")?,
+            ai_state: get("AiScriptState")?,
+            ai_bin: get("AiScriptBin")?,
             result: get("PlayerMatchResult")?,
             seed: get("GameSeed")?,
             victory_fn: get("VictoryFn")?,
@@ -1306,6 +1314,45 @@ impl Game for Live {
 
     fn timer(&mut self, ticks: Option<u32>) {
         show_timer(ticks);
+    }
+
+    fn start_ai(&mut self, player: u8, script: u8) -> bool {
+        if player >= 8 || script >= 128 {
+            return false;
+        }
+        // SAFETY: the game's player tables and its loaded `ai.bin`, read and written on the main thread
+        // inside the step. The state block is set up as the game's start-up routine sets it up for each
+        // player, after being cleared: the waiting time 0, the instruction pointer at the script's
+        // first instruction, the two lists, and the build-list limit 0xff. The per-tick runner takes it
+        // from there on the next tick, for a computer player only.
+        unsafe {
+            if core::ptr::read_volatile((self.a.owner + usize::from(player)) as *const u8) != 1 {
+                return false;
+            }
+            let bin = core::ptr::read_unaligned(self.a.ai_bin as *const usize);
+            if bin == 0 {
+                return false;
+            }
+            let record = usize::from(core::ptr::read_unaligned((bin + usize::from(script) * 2) as *const u16));
+            if record == 0 || record < 0x100 {
+                return false;
+            }
+            let block = self.a.ai_state + usize::from(player) * 0x30;
+            core::ptr::write_bytes(block as *mut u8, 0, 0x30);
+            let build = usize::from(core::ptr::read_unaligned((bin + record) as *const u16));
+            let second = usize::from(core::ptr::read_unaligned((bin + record + 2) as *const u16));
+            core::ptr::write_unaligned((block + 4) as *mut u32, (bin + record + 4) as u32);
+            core::ptr::write_unaligned((block + 0x23) as *mut u32, (bin + build) as u32);
+            core::ptr::write_unaligned((block + 0x27) as *mut u32, (bin + second) as u32);
+            core::ptr::write_volatile((block + 0x22) as *mut u8, 0xff);
+            core::ptr::write_volatile((self.a.ai_id + usize::from(player)) as *mut u8, script);
+        }
+        let host = HOST.load(Ordering::Acquire);
+        if !host.is_null() {
+            // SAFETY: the host table, valid while the plugin is loaded.
+            log(unsafe { &*host }, W2R_LOG_INFO, &format!("AI script {script} started for player {}", player + 1));
+        }
+        true
     }
 
     fn clear_terrain(&mut self, what: Terrain, left: u8, top: u8, right: u8, bottom: u8) {

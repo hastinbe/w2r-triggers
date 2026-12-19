@@ -158,8 +158,8 @@ fn what_this_version_does_not_run_is_refused_as_unsupported_with_its_place() {
         ("bad_value", "/triggers/0/actions/0/type".into())
     );
     assert_eq!(
-        refused(&one("", r#"{"type":"act.ai"}"#)),
-        ("unsupported", "/triggers/0/actions/0/type".into())
+        refused(&one("", r#"{"type":"act.ai","player":"P2","script":1}"#)),
+        ("bad_value", "/triggers/0/actions/0/type".into())
     );
     assert_eq!(
         refused(&one("", r#"{"type":"act.dance"}"#)),
@@ -526,8 +526,8 @@ fn unit_blocks_are_checked() {
         ("bad_type", format!("{a}/units"))
     );
     assert_eq!(
-        act(r#"{"type":"act.ai"}"#),
-        ("unsupported", format!("{a}/type"))
+        act(r#"{"type":"act.ai","player":"P2","script":1}"#),
+        ("bad_value", format!("{a}/type"))
     );
 }
 
@@ -1408,5 +1408,5 @@ fn briefings_and_the_next_scenario_are_read_and_checked() {
         let block = format!(r#"{{"type":"act.nextScenario","map":"{bad}"}}"#);
         assert_eq!(act(&block).unwrap_err().code, "bad_value", "{bad}");
     }
-    assert_eq!(act(r#"{"type":"act.ai"}"#).unwrap_err().code, "unsupported");
+    assert_eq!(act(r#"{"type":"act.ai","player":"P2","script":1}"#).unwrap_err().code, "bad_value");
 }
