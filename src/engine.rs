@@ -171,6 +171,10 @@ pub trait Game {
     fn play_sound(&mut self, player: u8, name: &str);
     /// Pauses or resumes the game on every machine at once.
     fn set_paused(&mut self, on: bool);
+    /// Shows these objectives, one line each, in the top-left corner of the HUD of the machine
+    /// whose local player is `player`, in place of the ones shown before; none hides them (a
+    /// local action). Called only when the lines change.
+    fn objectives(&mut self, player: u8, lines: &[String]);
 }
 
 /// A location as the match has it: `act.location` can move one off the map (LOC-03).
@@ -216,6 +220,9 @@ pub struct Engine {
     timer_paused: bool,
     /// The custom score of each player (`act.score`).
     scores: [u32; 8],
+    /// The objectives each player is shown (`act.objectives`), and the lines last printed from them.
+    objectives: [Vec<Vec<TextPart>>; 8],
+    objectives_shown: [Vec<String>; 8],
     rng: u32,
     finished: [bool; 8],
     /// What this cycle's actions decided for each player: `Some(true)` is a victory.
@@ -257,6 +264,8 @@ impl Engine {
             timer: 0,
             timer_paused: false,
             scores: [0; 8],
+            objectives: Default::default(),
+            objectives_shown: Default::default(),
             rng: 0,
             finished: [false; 8],
             results: [None; 8],
@@ -293,7 +302,7 @@ impl Engine {
     }
 
     /// The optional features the document asks for, as `FEATURE_` bits.
-    pub fn features(&self) -> u8 {
+    pub fn features(&self) -> u16 {
         self.doc.features
     }
 
@@ -390,6 +399,26 @@ impl Engine {
             game.timer(Some(self.timer));
         } else if shown {
             game.timer(None);
+        }
+        self.show_objectives(game);
+    }
+
+    /// `act.objectives`: each player's objectives printed again, so a variable in one is shown as
+    /// it is now; the game is told only when a line changes.
+    fn show_objectives(&mut self, game: &mut dyn Game) {
+        for p in 0..8u8 {
+            let i = usize::from(p);
+            if self.objectives[i].is_empty() && self.objectives_shown[i].is_empty() {
+                continue;
+            }
+            let lines: Vec<String> = self.objectives[i]
+                .iter()
+                .map(|o| self.print_to(p, o, crate::doc::MAX_HUD_OBJECTIVE))
+                .collect();
+            if lines != self.objectives_shown[i] {
+                game.objectives(p, &lines);
+                self.objectives_shown[i] = lines;
+            }
         }
     }
 
@@ -1396,6 +1425,8 @@ impl Engine {
                 }
             }
             Action::Pause { on } => game.set_paused(on),
+            // Shown when the step ends, with the variables as they are then.
+            Action::Objectives(ref lines) => self.objectives[list] = lines.clone(),
             Action::Ai { player, script } => {
                 for p in self.players(game, current, player) {
                     game.start_ai(p, script);

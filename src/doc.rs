@@ -21,6 +21,10 @@ pub const MAX_BRIEFING_TITLE: usize = 64;
 /// The most objectives a briefing lists, and the longest one.
 pub const MAX_OBJECTIVES: usize = 8;
 pub const MAX_OBJECTIVE: usize = 120;
+/// The most objectives `act.objectives` shows on the HUD, and the longest one once printed: the
+/// host gives a plugin 4 HUD lines of 64 bytes, and the countdown keeps one.
+pub const MAX_HUD_OBJECTIVES: usize = 3;
+pub const MAX_HUD_OBJECTIVE: usize = 64;
 /// The longest next scenario file name (NXT-01).
 pub const MAX_SCENARIO_FILE: usize = 64;
 
@@ -333,18 +337,27 @@ pub enum Terrain {
 }
 
 /// Optional features (spec §8.1), as bits of [`Document::features`].
-pub const FEATURE_TIMER: u8 = 1;
-pub const FEATURE_INVINCIBLE: u8 = 2;
-pub const FEATURE_COMMAND_MOST: u8 = 4;
-pub const FEATURE_TERRAIN: u8 = 8;
-pub const FEATURE_AI: u8 = 16;
-pub const FEATURE_CUES: u8 = 32;
-pub const FEATURE_PAUSE: u8 = 64;
-pub const FEATURE_SCORE: u8 = 128;
+pub const FEATURE_TIMER: u16 = 1;
+pub const FEATURE_INVINCIBLE: u16 = 2;
+pub const FEATURE_COMMAND_MOST: u16 = 4;
+pub const FEATURE_TERRAIN: u16 = 8;
+pub const FEATURE_AI: u16 = 16;
+pub const FEATURE_CUES: u16 = 32;
+pub const FEATURE_PAUSE: u16 = 64;
+pub const FEATURE_SCORE: u16 = 128;
+pub const FEATURE_OBJECTIVES: u16 = 256;
 /// The optional features this engine runs (OPT-02).
-pub const FEATURES: u8 =
-    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN | FEATURE_AI | FEATURE_CUES | FEATURE_PAUSE | FEATURE_SCORE;
-const FEATURE_NAMES: [(&str, u8); 8] = [
+pub const FEATURES: u16 = FEATURE_TIMER
+    | FEATURE_INVINCIBLE
+    | FEATURE_COMMAND_MOST
+    | FEATURE_TERRAIN
+    | FEATURE_AI
+    | FEATURE_CUES
+    | FEATURE_PAUSE
+    | FEATURE_SCORE
+    | FEATURE_OBJECTIVES;
+const FEATURE_NAMES: [(&str, u16); 9] = [
+    ("objectives", FEATURE_OBJECTIVES),
     ("score", FEATURE_SCORE),
     ("cues", FEATURE_CUES),
     ("pause", FEATURE_PAUSE),
@@ -718,6 +731,10 @@ pub enum Action {
     Pause {
         on: bool,
     },
+    /// Shows these objectives in the top-left corner of the HUD of the player the trigger runs
+    /// for, in place of the ones shown before; none hides them (`requires` `objectives`). The
+    /// variables in them are printed again at every step.
+    Objectives(Vec<Vec<TextPart>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -742,7 +759,7 @@ pub struct Document {
     /// The `where` lists of the selections, each 1 to 8 filters long.
     pub filters: Vec<Vec<Where>>,
     /// The optional features the document asks for (`requires`), as `FEATURE_` bits.
-    pub features: u8,
+    pub features: u16,
     /// BRF-02: shown before the first step of a single-player match.
     pub briefing: Option<Briefing>,
     pub triggers: Vec<Trigger>,
@@ -828,7 +845,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     let mut locations = Vec::new();
     let mut vars = Vec::new();
     let mut unit_vars = Vec::new();
-    let mut features = 0u8;
+    let mut features = 0u16;
     for key in ["requires", "locations", "switches", "vars", "unitVars"] {
         let Some(v) = root.get(key) else { continue };
         let at = format!("/{key}");
@@ -942,14 +959,14 @@ struct Names<'a> {
     locations: &'a [Location],
     vars: &'a [Var],
     unit_vars: &'a [UnitVar],
-    features: u8,
+    features: u16,
     /// The `where` lists read so far; they end up in [`Document::filters`].
     filters: RefCell<Vec<Vec<Where>>>,
 }
 
 impl Names<'_> {
     /// OPT-01: a block of an optional feature the document does not list is `bad_value`.
-    fn feature(&self, bit: u8, at: &str) -> Result<(), Fault> {
+    fn feature(&self, bit: u16, at: &str) -> Result<(), Fault> {
         if self.features & bit == 0 {
             return fault("bad_value", &format!("{at}/type"));
         }
@@ -958,8 +975,8 @@ impl Names<'_> {
 }
 
 /// `requires` (OPT-01): each a known feature, once; one this engine does not run fails the load.
-fn feature_list(items: &[Value], at: &str) -> Result<u8, Fault> {
-    let mut features = 0u8;
+fn feature_list(items: &[Value], at: &str) -> Result<u16, Fault> {
+    let mut features = 0u16;
     for (i, item) in items.iter().enumerate() {
         let at = format!("{at}/{i}");
         let bit = choice(item, &at, &FEATURE_NAMES)?;
@@ -2443,6 +2460,17 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
             args(b, at, &[], &[])?;
             Action::Pause { on: true }
         }
+        "act.objectives" => {
+            names.feature(FEATURE_OBJECTIVES, at)?;
+            args(b, at, &["objectives"], &[])?;
+            let at = p("objectives");
+            let list = text_list(have(b, "objectives"), &at, names, MAX_HUD_OBJECTIVES, MAX_HUD_OBJECTIVE)?;
+            // An empty line would be no line on the HUD.
+            if let Some(i) = list.iter().position(Vec::is_empty) {
+                return fault("bad_value", &format!("{at}/{i}"));
+            }
+            Action::Objectives(list)
+        }
         k if LATER_ACTIONS.contains(&k) => return fault("unsupported", &p("type")),
         _ => return fault("unknown_block", &p("type")),
     })
@@ -2458,15 +2486,20 @@ mod tests;
 /// BRF-01: a briefing's objectives, up to `MAX_OBJECTIVES` lines of text (variables allowed), each
 /// at most `MAX_OBJECTIVE` bytes once printed.
 fn objective_list(v: &Value, at: &str, names: &Names) -> Result<Vec<Vec<TextPart>>, Fault> {
+    text_list(v, at, names, MAX_OBJECTIVES, MAX_OBJECTIVE)
+}
+
+/// Up to `most` one-line texts (variables allowed), each at most `max` bytes once printed.
+fn text_list(v: &Value, at: &str, names: &Names, most: usize, max: usize) -> Result<Vec<Vec<TextPart>>, Fault> {
     let Some(items) = v.as_array() else {
         return fault("bad_type", at);
     };
-    if items.len() > MAX_OBJECTIVES {
+    if items.len() > most {
         return fault("too_many", at);
     }
     items
         .iter()
         .enumerate()
-        .map(|(i, item)| template_limit(item, &format!("{at}/{i}"), names, false, MAX_OBJECTIVE))
+        .map(|(i, item)| template_limit(item, &format!("{at}/{i}"), names, false, max))
         .collect()
 }

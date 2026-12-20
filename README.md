@@ -18,11 +18,11 @@ What a document may use today:
 | | |
 |---|---|
 | Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.timer`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.mem`, `cond.command`, `cond.commandMost`, `cond.commandLeast`, `cond.kills`, `cond.score`, `cond.rank`, `cond.opponents`, `cond.allied`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
-| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai`, `act.center`, `act.ping`, `act.sound`, `act.pause`, `act.score` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai`, `act.center`, `act.ping`, `act.sound`, `act.pause`, `act.score`, `act.objectives` |
 | Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`, `Allies`, `Foes`; `Neutral` where units are counted, selected or given |
 | Numbers | a number, `{"var": ...}` for a variable's value when the block runs, or in `act.var.copy` a memory value, a count, a unit's field or a random number |
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
-| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
+| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`, `score`, `objectives`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
 A section may be stored deflated (header flag bit 0, a zlib stream of the JSON). The size limit applies to the inflated JSON, so a small stored section cannot expand past it.
 
@@ -180,3 +180,14 @@ Buildings or Total scores: the scores here are the ones the game counts.
   matching units there than each other player in the game; a tie is false.
 
 Custom scores are not saved with a saved game (like the rest of the engine's state).
+
+## Our own extra: objectives on the HUD
+
+Not in the spec; like the objectives a campaign mission keeps in sight. Needs `"requires": ["objectives"]`.
+
+`{"type":"act.objectives","objectives":["Destroy the orc base","Keep {heroes} heroes alive"]}` shows the
+lines in the top-left corner of the game screen, below the resource bar, one under the other, for the player
+the trigger runs for (on that player's machine only, like `act.text`). They replace the lines shown before;
+`"objectives":[]` hides them. At most 3 lines (the host gives a plugin 4 HUD lines and the countdown keeps
+one), each a one-line text of at most 64 bytes once printed; an empty line is refused. Variables in them are
+printed again at every step, so `{heroes}` shows the value it has now.

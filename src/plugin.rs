@@ -64,6 +64,8 @@ static PACE: Mutex<Option<(Instant, u32, f32)>> = Mutex::new(None);
 const DEFAULT_PACE: f32 = 75.0;
 /// The HUD line the countdown is shown on.
 const TIMER_KEY: &str = "countdown";
+/// The HUD lines `act.objectives` shows the objectives on, top left, one each.
+const OBJECTIVE_KEYS: [&str; doc::MAX_HUD_OBJECTIVES] = ["objective1", "objective2", "objective3"];
 
 /// The map's `UNIT` section as (x, y, type, owner), kept from the map's load for UV-03.
 static PLACED: Mutex<Vec<(u16, u16, u8, u8)>> = Mutex::new(Vec::new());
@@ -1396,6 +1398,13 @@ impl Game for Live {
         }
     }
 
+    fn objectives(&mut self, player: u8, lines: &[String]) {
+        // Local, like a text: only on the machine whose local player they are for.
+        if player == self.local {
+            show_objectives(lines);
+        }
+    }
+
     fn set_paused(&mut self, on: bool) {
         let host = HOST.load(Ordering::Acquire);
         if !host.is_null() {
@@ -1596,6 +1605,21 @@ fn show_timer(ticks: Option<u32>) {
     }
 }
 
+/// `act.objectives`: the lines in the top-left corner of the HUD, below the resource bar, in
+/// order; none removes them. Each is set again, removed first, so the host keeps them in order.
+fn show_objectives(lines: &[String]) {
+    let Some(host) = host() else { return };
+    if host.struct_size < W2R_HOST_HUD_TEXT_SIZE {
+        return;
+    }
+    for key in OBJECTIVE_KEYS {
+        unsafe { (host.hud_text_set)(host.token, s(key), s(""), W2R_HUD_TOP_LEFT) };
+    }
+    for (key, line) in OBJECTIVE_KEYS.iter().zip(lines) {
+        unsafe { (host.hud_text_set)(host.token, s(key), s(line), W2R_HUD_TOP_LEFT) };
+    }
+}
+
 /// In place of the game's `ApplyDamage(attacker, target, damage)`: damage to an invincible unit
 /// is dropped.
 unsafe extern "C" fn damage_detour(attacker: *mut c_void, target: *mut c_void, damage: u32) {
@@ -1675,6 +1699,7 @@ fn drop_engine(slot: &mut Option<Engine>) -> Option<Engine> {
         }
         unhook_damage();
         show_timer(None);
+        show_objectives(&[]);
         *PACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     engine

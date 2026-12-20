@@ -46,6 +46,9 @@ struct Fake {
     ai: Vec<(u8, u8)>,
     cues: Vec<String>,
     paused: Vec<bool>,
+    /// The objectives each player's HUD shows, and each time the game was told, as (player, lines).
+    hud: [Vec<String>; 8],
+    hud_told: Vec<(u8, Vec<String>)>,
 }
 
 impl Fake {
@@ -84,6 +87,8 @@ impl Fake {
             ai: Vec::new(),
             cues: Vec::new(),
             paused: Vec::new(),
+            hud: Default::default(),
+            hud_told: Vec::new(),
         }
     }
 }
@@ -315,6 +320,10 @@ impl Game for Fake {
     }
     fn set_paused(&mut self, on: bool) {
         self.paused.push(on);
+    }
+    fn objectives(&mut self, player: u8, lines: &[String]) {
+        self.hud[usize::from(player)] = lines.to_vec();
+        self.hud_told.push((player, lines.to_vec()));
     }
 }
 
@@ -1975,4 +1984,79 @@ fn score_and_rank_blocks_need_the_score_feature() {
     assert!(with(score, r#"{"type":"cond.rank","of":"score","rank":"most"}"#).is_err());
     assert!(with(score, r#"{"type":"cond.rank","of":"kills","rank":"best"}"#).is_err());
     assert!(with(score, r#"{"type":"cond.score","player":"P1","cmp":"atLeast","n":10}"#).is_ok());
+}
+
+fn lines(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|&l| l.to_owned()).collect()
+}
+
+#[test]
+fn objectives_show_on_the_hud_of_the_player_the_trigger_runs_for_and_follow_the_variables() {
+    let mut e = engine(
+        r#","requires":["objectives"],"vars":[{"name":"wave","initial":3},{"name":"score","scope":"player","initial":7}]"#,
+        &[
+            trigger(
+                r#""P1""#,
+                ALWAYS,
+                r#"{"type":"act.objectives","objectives":["Survive {wave} waves","Score {score} of 10"]},
+                   {"type":"act.wait","n":5},{"type":"act.var","var":"wave","mod":"add","n":1},
+                   {"type":"act.wait","n":5},{"type":"act.objectives","objectives":[]}"#,
+            ),
+            trigger(r#""P2""#, ALWAYS, r#"{"type":"act.objectives","objectives":["Guard {score:P1}"]}"#),
+        ]
+        .join(","),
+    );
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.hud[0], lines(&["Survive 3 waves", "Score 7 of 10"]));
+    assert_eq!(g.hud[1], lines(&["Guard 7"]));
+    assert!(g.hud[2..].iter().all(Vec::is_empty));
+    // Nothing changed: the game is not told again.
+    e.on_step(&mut g, 1);
+    assert_eq!(g.hud_told.len(), 2);
+    // The variable changes and the line with it, without running the action again.
+    for _ in 0..5 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!(g.hud[0], lines(&["Survive 4 waves", "Score 7 of 10"]));
+    assert_eq!(g.hud[1], lines(&["Guard 7"]));
+    assert_eq!(g.hud_told.len(), 3);
+    // An empty list hides them.
+    for _ in 0..5 {
+        e.on_step(&mut g, 1);
+    }
+    assert!(g.hud[0].is_empty());
+    assert_eq!(g.hud_told.len(), 4);
+    for _ in 0..5 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!(g.hud_told.len(), 4);
+}
+
+#[test]
+fn objectives_need_their_feature_and_fit_the_hud() {
+    let with = |requires: &str, block: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"vars":[{{"name":"wave"}}],"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{block}]}}]}}"#
+        );
+        parse_document(json.as_bytes()).map(|_| ()).map_err(|f| (f.code, f.pointer))
+    };
+    let at = |i: usize| format!("/triggers/0/actions/{i}");
+    let req = r#","requires":["objectives"]"#;
+    let ok = r#"{"type":"act.objectives","objectives":["Kill {wave}","b","c"]}"#;
+    assert_eq!(with(req, ok), Ok(()));
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":[]}"#), Ok(()));
+    assert_eq!(with("", ok), Err(("bad_value", at(0) + "/type")), "not asked for in requires");
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":["a","b","c","d"]}"#).unwrap_err().0, "too_many");
+    let long = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(65));
+    assert_eq!(with(req, &long).unwrap_err().0, "bad_value");
+    let fits = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(64));
+    assert_eq!(with(req, &fits), Ok(()));
+    assert_eq!(
+        with(req, r#"{"type":"act.objectives","objectives":["a",""]}"#),
+        Err(("bad_value", at(0) + "/objectives/1"))
+    );
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":["{nobody}"]}"#).unwrap_err().0, "unknown_name");
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":"a"}"#).unwrap_err().0, "bad_type");
+    assert_eq!(with(req, r#"{"type":"act.objectives"}"#).unwrap_err().0, "missing_field");
 }
