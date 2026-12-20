@@ -177,6 +177,9 @@ pub trait Game {
     /// whose local player is `player`, in place of the ones shown before; none hides them (a
     /// local action). Called only when the lines change.
     fn objectives(&mut self, player: u8, lines: &[String]);
+    /// The same list in full (up to 8 lines of 120 bytes, as printed now), for the game's Objectives
+    /// dialog; an empty list gives the game's own text back. Called when the full list changes.
+    fn objectives_full(&mut self, _player: u8, _lines: &[String]) {}
 }
 
 /// A location as the match has it: `act.location` can move one off the map (LOC-03).
@@ -225,6 +228,7 @@ pub struct Engine {
     /// The objectives each player is shown (`act.objectives`), and the lines last printed from them.
     objectives: [Vec<Vec<TextPart>>; 8],
     objectives_shown: [Vec<String>; 8],
+    objectives_full_shown: [Vec<String>; 8],
     rng: u32,
     finished: [bool; 8],
     /// What this cycle's actions decided for each player: `Some(true)` is a victory.
@@ -268,6 +272,7 @@ impl Engine {
             scores: [0; 8],
             objectives: Default::default(),
             objectives_shown: Default::default(),
+            objectives_full_shown: Default::default(),
             rng: 0,
             finished: [false; 8],
             results: [None; 8],
@@ -423,7 +428,7 @@ impl Engine {
     fn show_objectives(&mut self, game: &mut dyn Game) {
         for p in 0..8u8 {
             let i = usize::from(p);
-            if self.objectives[i].is_empty() && self.objectives_shown[i].is_empty() {
+            if self.objectives[i].is_empty() && self.objectives_shown[i].is_empty() && self.objectives_full_shown[i].is_empty() {
                 continue;
             }
             let lines: Vec<String> = self.objectives[i]
@@ -434,6 +439,11 @@ impl Engine {
             if lines != self.objectives_shown[i] {
                 game.objectives(p, &lines);
                 self.objectives_shown[i] = lines;
+            }
+            let full: Vec<String> = self.objectives[i].iter().map(|o| self.print_to(p, o, crate::doc::MAX_OBJECTIVE)).collect();
+            if full != self.objectives_full_shown[i] {
+                game.objectives_full(p, &full);
+                self.objectives_full_shown[i] = full;
             }
         }
     }

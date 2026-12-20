@@ -49,6 +49,7 @@ struct Fake {
     /// The objectives each player's HUD shows, and each time the game was told, as (player, lines).
     hud: [Vec<String>; 8],
     hud_told: Vec<(u8, Vec<String>)>,
+    full_told: Vec<(u8, Vec<String>)>,
 }
 
 impl Fake {
@@ -89,6 +90,7 @@ impl Fake {
             paused: Vec::new(),
             hud: Default::default(),
             hud_told: Vec::new(),
+            full_told: Vec::new(),
         }
     }
 }
@@ -324,6 +326,9 @@ impl Game for Fake {
     fn objectives(&mut self, player: u8, lines: &[String]) {
         self.hud[usize::from(player)] = lines.to_vec();
         self.hud_told.push((player, lines.to_vec()));
+    }
+    fn objectives_full(&mut self, player: u8, lines: &[String]) {
+        self.full_told.push((player, lines.to_vec()));
     }
 }
 
@@ -2032,6 +2037,30 @@ fn objectives_show_on_the_hud_of_the_player_the_trigger_runs_for_and_follow_the_
         e.on_step(&mut g, 1);
     }
     assert_eq!(g.hud_told.len(), 4);
+}
+
+#[test]
+fn the_objectives_dialog_gets_every_line_in_full_and_the_hud_only_the_first_three() {
+    let mut e = engine(
+        r#","requires":["objectives"],"vars":[{"name":"n","initial":1}]"#,
+        &trigger(
+            r#""P1""#,
+            ALWAYS,
+            r#"{"type":"act.objectives","objectives":["a {n}","b","c","d","e"]},{"type":"act.wait","n":3},{"type":"act.var","var":"n","mod":"add","n":1}"#,
+        ),
+    );
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.hud[0], lines(&["a 1", "b", "c"]));
+    assert_eq!(g.full_told, vec![(0, lines(&["a 1", "b", "c", "d", "e"]))]);
+    // Unchanged: not told again. A variable changes a line: told once more.
+    e.on_step(&mut g, 1);
+    assert_eq!(g.full_told.len(), 1);
+    for _ in 0..3 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!(g.full_told.len(), 2);
+    assert_eq!(g.full_told[1].1[0], "a 2");
 }
 
 #[test]

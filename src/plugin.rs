@@ -1409,6 +1409,12 @@ impl Game for Live {
         }
     }
 
+    fn objectives_full(&mut self, player: u8, lines: &[String]) {
+        if player == self.local {
+            set_objectives_dialog(lines);
+        }
+    }
+
     fn set_paused(&mut self, on: bool) {
         let host = HOST.load(Ordering::Acquire);
         if !host.is_null() {
@@ -1624,6 +1630,19 @@ fn show_objectives(lines: &[String]) {
     }
 }
 
+/// The game's Objectives dialog: the whole list, up to 8 lines; none gives the game's own text back. An
+/// older host has no call for it and keeps the HUD lines only.
+fn set_objectives_dialog(lines: &[String]) {
+    let Some(host) = host() else { return };
+    if host.struct_size < W2R_HOST_OBJECTIVES_SIZE {
+        return;
+    }
+    let status = unsafe { (host.objectives_set)(host.token, s(&lines.join("\n"))) };
+    if status != W2R_OK {
+        log(host, W2R_LOG_WARN, &format!("objectives not set ({status})"));
+    }
+}
+
 /// In place of the game's `ApplyDamage(attacker, target, damage)`: damage to an invincible unit
 /// is dropped.
 unsafe extern "C" fn damage_detour(attacker: *mut c_void, target: *mut c_void, damage: u32) {
@@ -1704,6 +1723,7 @@ fn drop_engine(slot: &mut Option<Engine>) -> Option<Engine> {
         unhook_damage();
         show_timer(None);
         show_objectives(&[]);
+        set_objectives_dialog(&[]);
         if let Some(host) = host() {
             briefing_music(host, None);
         }
