@@ -25,6 +25,7 @@ struct Fake {
     orders: Vec<(u16, u8, u8, u8, Option<u16>)>,
     /// (player, text, yellow, seconds).
     texts: Vec<(u8, String, bool, u8)>,
+    notes: Vec<String>,
     /// `allies[a][b]`: a treats b as an ally.
     allies: [[bool; 8]; 8],
     /// `vision[a][b]`: b sees what a sees.
@@ -71,6 +72,7 @@ impl Fake {
             removed: Vec::new(),
             orders: Vec::new(),
             texts: Vec::new(),
+            notes: Vec::new(),
             allies: [[false; 8]; 8],
             vision: [[false; 8]; 8],
             revealed: Vec::new(),
@@ -205,6 +207,9 @@ impl Game for Fake {
         if let Some(u) = self.units.iter_mut().find(|u| u.slot == slot) {
             u.hp = hp;
         }
+    }
+    fn note(&mut self, text: &str) {
+        self.notes.push(text.to_owned());
     }
     fn set_mana(&mut self, slot: u16, mana: u8) {
         if let Some(u) = self.units.iter_mut().find(|u| u.slot == slot) {
@@ -804,6 +809,27 @@ fn create_places_units_at_the_middle_and_stops_when_there_is_no_room() {
         g.created.is_empty(),
         "nothing for a player whose slot is empty"
     );
+}
+
+#[test]
+fn an_action_that_does_nothing_says_so_once() {
+    // An empty selection looks like an action that worked; the log line is what tells them apart.
+    let kill = trigger(
+        r#""P1""#,
+        ALWAYS,
+        r#"{"type":"act.kill","units":{"unit":"any","player":"Current","location":1}},{"type":"act.preserve"}"#,
+    );
+    let mut g = Fake::new();
+    let mut e = with_places(&kill);
+    for step in 1..=5 {
+        e.on_step(&mut g, step);
+    }
+    assert_eq!(g.notes.len(), 1, "once, not each cycle: {:?}", g.notes);
+    assert!(g.notes[0].contains("act.kill") && g.notes[0].contains("no unit was selected"), "{:?}", g.notes);
+    g.units = vec![unit(1, FOOTMAN, 0, 11, 11)];
+    let mut e = with_places(&kill);
+    e.on_step(&mut g, 1);
+    assert_eq!(g.notes.len(), 1, "a kill that found a unit says nothing");
 }
 
 #[test]

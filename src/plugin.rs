@@ -119,7 +119,9 @@ const UNIT_ORDER_PENDING: usize = 0x54;
 const STATE_GONE: u16 = 7;
 const STATE_INSIDE: u16 = 8;
 const STATE_FINISHED: u16 = 0x80;
-/// Not on the map as a unit that can take an order: inside something, or hidden.
+/// Not on the map as a unit that can take an order: free, dying, dead, or inside something. (Bit
+/// 0x4000 is not here: the game sets it on a unit that has just been stopped, and a move order
+/// right after is accepted.)
 const STATE_NO_ORDERS: u16 = 0x000f;
 /// Movement classes other than land.
 const CLASS_AIR: u8 = 1;
@@ -800,6 +802,7 @@ impl Game for Live {
             || flags & KIND_BUILDING != 0
             || flags & KIND_MOBILE == 0
         {
+            self.note(&format!("act.move: unit {slot} (kind {kind}, state {state:#06x}) cannot be moved"));
             return false;
         }
         let free: TileFreeFn = unsafe { core::mem::transmute(self.a.tile_free) };
@@ -929,7 +932,7 @@ impl Game for Live {
                 || y >= side
                 || (attack != 0 && flags & KIND_CAN_ATTACK == 0)
                 || (needs != 0 && (needs & ORDER_IS_SPELL != 0 || flags & needs == 0));
-            if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+            if refused && LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 40 {
                 if let Some(h) = host() {
                     log(
                         h,
@@ -991,6 +994,7 @@ impl Game for Live {
                 || x >= side
                 || y >= side
             {
+                self.note(&format!("act.cast: the game would not take order {order} for unit {slot} (kind {kind}, state {state:#06x})"));
                 return;
             }
             core::ptr::write_unaligned(self.a.order_current as *mut u16, u16::from(order));
@@ -1010,6 +1014,16 @@ impl Game for Live {
         if let Some(record) = self.record(slot) {
             // SAFETY: the unit's hit points, written on the main thread inside the step.
             unsafe { core::ptr::write_unaligned((record + UNIT_HP) as *mut u16, hp) };
+        }
+    }
+
+    fn note(&mut self, text: &str) {
+        static LINES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        // A map that does nothing in a loop must not fill the log.
+        if LINES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 60 {
+            if let Some(h) = host() {
+                log(h, W2R_LOG_WARN, text);
+            }
         }
     }
 

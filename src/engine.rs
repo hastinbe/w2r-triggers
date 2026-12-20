@@ -105,6 +105,8 @@ pub trait Game {
     fn cast(&mut self, slot: u16, order: u8, x: u8, y: u8, target: Option<u16>);
     fn set_hp(&mut self, slot: u16, hp: u16);
     fn set_mana(&mut self, slot: u16, mana: u8);
+    /// A line for the log: an action did nothing, and why. Nothing by default.
+    fn note(&mut self, _text: &str) {}
     /// Shows a text on the message line of the machine whose local player is `player`, and
     /// nowhere else (TXT-02). It changes no game state.
     fn text(&mut self, player: u8, text: &str, yellow: bool, seconds: u8);
@@ -203,6 +205,8 @@ pub struct Engine {
     wait: [u32; 8],
     /// The place in `lists[p]` of the copy whose Wait `wait[p]` is.
     wait_owner: [Option<usize>; 8],
+    /// The actions that already said they did nothing: (player, place in the list, step).
+    noted: std::collections::BTreeSet<(u8, usize, usize)>,
     elapsed: u32,
     cycle_in: i64,
     switches: [bool; 256],
@@ -251,6 +255,7 @@ impl Engine {
             lists: Default::default(),
             wait: [0; 8],
             wait_owner: [None; 8],
+            noted: std::collections::BTreeSet::new(),
             elapsed: 0,
             cycle_in: 0,
             switches: [false; 256],
@@ -650,6 +655,26 @@ impl Engine {
         let (left, top) = (left.clamp(0, side), top.clamp(0, side));
         let (right, bottom) = (right.clamp(0, side), bottom.clamp(0, side));
         (left < right && top < bottom).then_some((left as u8, top as u8, right as u8, bottom as u8))
+    }
+
+    /// A selection for an action, and a line in the log (once for each place in the document) when
+    /// it is empty: an action that does nothing otherwise looks like one that worked.
+    fn picked(&mut self, game: &mut dyn Game, current: u8, at: usize, what: &str, units: Units) -> Vec<Unit> {
+        let found = self.selection(&*game, current, units);
+        if found.is_empty() {
+            self.dry(game, current, at, &format!("{what}: no unit was selected"));
+        }
+        found
+    }
+
+    /// Says once for each action in each player's list that it did nothing, and why.
+    fn dry(&mut self, game: &mut dyn Game, current: u8, at: usize, why: &str) {
+        let list = usize::from(current);
+        let pc = self.lists[list].get(at).map_or(0, |c| c.pc);
+        if self.noted.insert((current, at, pc)) {
+            let trigger = self.lists[list].get(at).map_or(0, |c| c.trigger);
+            game.note(&format!("trigger {trigger} (player {}): {why}", current + 1));
+        }
     }
 
     /// A selection for an action (UNI-01, UNI-02): finished or not, the first `count`. A unit
@@ -1063,6 +1088,7 @@ impl Engine {
             } => {
                 let owner = Self::one(current, player);
                 let count = self.value(current, count).clamp(0, 255);
+                let mut made = 0;
                 let mut first = None;
                 if game.present(owner) {
                     let (x, y) = self.center_tile(game, location);
@@ -1074,7 +1100,11 @@ impl Engine {
                         if first.is_none() {
                             first = game.unit(slot).map(|u| (u.slot, u.serial));
                         }
+                        made += 1;
                     }
+                }
+                if made < count {
+                    self.dry(game, current, at, &format!("act.create: made {made} of {count} (no room, or no such player)"));
                 }
                 // `keep` gets the first one made, or is emptied when none was.
                 if let Some(keep) = keep {
@@ -1083,28 +1113,30 @@ impl Engine {
             }
             Action::Kill(units) => {
                 // Chosen first, then killed: a death does not change who was selected.
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.kill", units) {
                     game.kill(unit.slot);
                 }
             }
             Action::Remove(units) => {
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.remove", units) {
                     game.remove(unit.slot);
                 }
             }
             Action::Move { units, location } => {
                 let (x, y) = self.center_tile(game, location);
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.move", units) {
                     // A building stays where it is.
                     if !game.unit_kind(unit.kind).building {
-                        game.relocate(unit.slot, x, y);
+                        if !game.relocate(unit.slot, x, y) {
+                            self.dry(game, current, at, "act.move: a unit could not be put there (no room, or the game refused)");
+                        }
                     }
                 }
             }
             Action::Give { units, to } => {
                 let owner = Self::one(current, to);
                 if owner == NEUTRAL || game.present(owner) {
-                    for unit in self.selection(game, current, units) {
+                    for unit in self.picked(game, current, at, "act.give", units) {
                         if unit.owner != owner {
                             game.give(unit.slot, owner);
                         }
@@ -1112,7 +1144,7 @@ impl Engine {
                 }
             }
             Action::Order { units, order } => {
-                let found = self.selection(game, current, units);
+                let found = self.picked(game, current, at, "act.order", units);
                 let place = match order {
                     Order::Move(l) | Order::Patrol(l) | Order::AttackAt(l) => {
                         Some(self.center_tile(game, l))
@@ -1148,7 +1180,7 @@ impl Engine {
                 percent,
             } => {
                 let n = i64::from(self.amount(current, n));
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.hp", units) {
                     let max = i64::from(game.unit_kind(unit.kind).max_hp.max(1));
                     // UNI-03: a percent is of the type's maximum, rounded down.
                     let n = if percent {
@@ -1167,7 +1199,7 @@ impl Engine {
             }
             Action::Mana { units, modify, n } => {
                 let n = i64::from(self.amount(current, n));
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.mana", units) {
                     // Units without mana are skipped.
                     if !game.unit_kind(unit.kind).mana {
                         continue;
@@ -1203,6 +1235,9 @@ impl Engine {
             }
             Action::UvarSet { var, pick, units } => {
                 let chosen = self.pick(game, current, pick, units);
+                if chosen.is_none() {
+                    self.dry(game, current, at, "act.uvar.set: no unit was selected, the variable is empty");
+                }
                 self.hold(current, var, chosen);
             }
             Action::UvarCopy { var, from } => {
@@ -1231,16 +1266,21 @@ impl Engine {
                 free,
             } => {
                 let Some(unit) = self.unit_of(game, current, caster).filter(|u| !u.inside) else {
+                    self.dry(game, current, at, "act.cast: the caster is gone or inside something");
                     return Flow::Next;
                 };
                 // Nothing without the research, unless it is free.
                 if !free && !game.spell_known(unit.owner, spell.bit) {
+                    self.dry(game, current, at, "act.cast: the spell is not researched");
                     return Flow::Next;
                 }
                 let (x, y, target) = match aim {
                     Aim::Unit(t) => match self.unit_of(game, current, t).filter(|u| !u.inside) {
                         Some(t) => (t.x, t.y, Some(t.slot)),
-                        None => return Flow::Next,
+                        None => {
+                            self.dry(game, current, at, "act.cast: the target is gone or inside something");
+                            return Flow::Next;
+                        }
                     },
                     Aim::Location(l) => {
                         let (x, y) = self.center_tile(game, l);
@@ -1256,7 +1296,7 @@ impl Engine {
                 game.cast(unit.slot, spell.order, x, y, target);
             }
             Action::Invincible { units, what } => {
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.invincible", units) {
                     let on = match what {
                         Toggle::On => true,
                         Toggle::Off => false,
@@ -1267,7 +1307,7 @@ impl Engine {
             }
             Action::Mine { units, modify, n } => {
                 let n = self.amount(current, n);
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.mine", units) {
                     if !game.unit_kind(unit.kind).resource {
                         continue;
                     }
@@ -1316,7 +1356,7 @@ impl Engine {
                 }
             }
             Action::Transform { units, to } => {
-                for unit in self.selection(game, current, units) {
+                for unit in self.picked(game, current, at, "act.transform", units) {
                     if unit.kind == to {
                         continue;
                     }
@@ -1326,6 +1366,8 @@ impl Engine {
                         let max = u32::from(game.unit_kind(to).max_hp.max(1));
                         let hp = (u32::from(unit.hp) * max / old_max).clamp(1, max);
                         game.set_hp(unit.slot, hp as u16);
+                    } else {
+                        self.dry(game, current, at, "act.transform: that unit cannot become that type (a different movement class, or a size that does not match)");
                     }
                 }
             }
