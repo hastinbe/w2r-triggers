@@ -29,7 +29,7 @@ source = "git+https://github.com/hastinbe/w2r-sdk?rev=51ed5e2#51ed5e28d24631cf22
 
 [[package]]
 name = "w2r-triggers"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "miniz_oxide",
  "w2r-abi",

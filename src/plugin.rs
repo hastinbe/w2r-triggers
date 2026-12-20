@@ -1058,6 +1058,7 @@ impl Game for Live {
         if player != self.local {
             return;
         }
+        set_objectives(words);
         show_briefing(words);
     }
 
@@ -1736,6 +1737,8 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
             let engine = Engine::new(document);
             // BRF-02: the map's own briefing, before the first step.
             if let Some(words) = engine.opening_briefing() {
+                // The objectives are the match's too, shown or not (a networked match shows no briefing).
+                set_objectives(&words);
                 show_briefing(&words);
             }
             *slot = Some(engine);
@@ -1749,6 +1752,21 @@ fn on_section(host: &W2rHost, section: &W2rEvtMapSection) {
                 &format!("map refused: {} at {:?}", fault.code, fault.pointer),
             );
             unsafe { (host.map_load_fail)(host.token, s(fault.code), s(&fault.pointer)) };
+        }
+    }
+}
+
+/// The briefing's objectives become the match's Objectives list (the dialog and the top left of the
+/// screen), in place of "Destroy your enemies". A briefing with none leaves the list as it is.
+fn set_objectives(words: &BriefingWords) {
+    let Some(host) = (unsafe { HOST.load(Ordering::Acquire).as_ref() }) else {
+        return;
+    };
+    if host.struct_size >= W2R_HOST_OBJECTIVES_SIZE && !words.objectives.is_empty() {
+        let list = words.objectives.join("\n");
+        let status = unsafe { (host.objectives_set)(host.token, s(&list)) };
+        if status != W2R_OK {
+            log(host, W2R_LOG_WARN, &format!("objectives not set ({status})"));
         }
     }
 }
