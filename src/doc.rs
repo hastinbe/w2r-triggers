@@ -37,7 +37,34 @@ pub struct Briefing {
     pub background: u8,
     /// The objectives listed beside the text: up to `MAX_OBJECTIVES` short lines (BRF-01).
     pub objectives: Vec<Vec<TextPart>>,
+    /// The song played while it shows, one of [`SONGS`] (`requires` `music`); `None` is the
+    /// game's war room song for the background.
+    pub music: Option<&'static str>,
 }
+
+/// The game's songs by the host's ids, and `silence` for none.
+pub const SONGS: [&str; 20] = [
+    "human1",
+    "human2",
+    "human3",
+    "human4",
+    "human5",
+    "human6",
+    "orc1",
+    "orc2",
+    "orc3",
+    "orc4",
+    "orc5",
+    "orc6",
+    "human_war_room",
+    "orc_war_room",
+    "human_victory",
+    "orc_victory",
+    "human_defeat",
+    "orc_defeat",
+    "disco",
+    "silence",
+];
 
 /// Why a document is refused: a validation code (VAL-01) and a JSON pointer to the place.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +373,7 @@ pub const FEATURE_CUES: u16 = 32;
 pub const FEATURE_PAUSE: u16 = 64;
 pub const FEATURE_SCORE: u16 = 128;
 pub const FEATURE_OBJECTIVES: u16 = 256;
+pub const FEATURE_MUSIC: u16 = 512;
 /// The optional features this engine runs (OPT-02).
 pub const FEATURES: u16 = FEATURE_TIMER
     | FEATURE_INVINCIBLE
@@ -355,8 +383,10 @@ pub const FEATURES: u16 = FEATURE_TIMER
     | FEATURE_CUES
     | FEATURE_PAUSE
     | FEATURE_SCORE
-    | FEATURE_OBJECTIVES;
-const FEATURE_NAMES: [(&str, u16); 9] = [
+    | FEATURE_OBJECTIVES
+    | FEATURE_MUSIC;
+const FEATURE_NAMES: [(&str, u16); 10] = [
+    ("music", FEATURE_MUSIC),
     ("objectives", FEATURE_OBJECTIVES),
     ("score", FEATURE_SCORE),
     ("cues", FEATURE_CUES),
@@ -916,11 +946,11 @@ fn briefing_block(b: &Value, at: &str, names: &Names, top: bool) -> Result<Brief
         keys(
             b,
             at,
-            &["title", "text", "background", "objectives"],
+            &["title", "text", "background", "objectives", "music"],
             &["text", "background"],
         )?;
     } else {
-        args(b, at, &["text", "background"], &["title", "objectives"])?;
+        args(b, at, &["text", "background"], &["title", "objectives", "music"])?;
     }
     Ok(Briefing {
         title: match b.get("title") {
@@ -932,6 +962,20 @@ fn briefing_block(b: &Value, at: &str, names: &Names, top: bool) -> Result<Brief
         objectives: match b.get("objectives") {
             None => Vec::new(),
             Some(v) => objective_list(v, &p("objectives"), names)?,
+        },
+        music: match b.get("music") {
+            None => None,
+            Some(v) => {
+                // OPT-01, as `Names::feature` does it for a block.
+                if names.features & FEATURE_MUSIC == 0 {
+                    return fault("bad_value", &p("music"));
+                }
+                let song = text(v, &p("music"))?;
+                match SONGS.iter().find(|&&id| id == song) {
+                    Some(&id) => Some(id),
+                    None => return fault("bad_value", &p("music")),
+                }
+            }
         },
     })
 }

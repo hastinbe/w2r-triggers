@@ -22,7 +22,7 @@ What a document may use today:
 | Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`, `Allies`, `Foes`; `Neutral` where units are counted, selected or given |
 | Numbers | a number, `{"var": ...}` for a variable's value when the block runs, or in `act.var.copy` a memory value, a count, a unit's field or a random number |
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
-| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`, `score`, `objectives`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
+| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`, `score`, `objectives`, `music`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
 A section may be stored deflated (header flag bit 0, a zlib stream of the JSON). The size limit applies to the inflated JSON, so a small stored section cannot expand past it.
 
@@ -191,3 +191,16 @@ the trigger runs for (on that player's machine only, like `act.text`). They repl
 `"objectives":[]` hides them. At most 3 lines (the host gives a plugin 4 HUD lines and the countdown keeps
 one), each a one-line text of at most 64 bytes once printed; an empty line is refused. Variables in them are
 printed again at every step, so `{heroes}` shows the value it has now.
+
+With `objectives` in `requires`, a briefing that lists `objectives` (the document's `briefing` or an
+`act.briefing`) also sets the HUD's: the document's for every player from the start, an `act.briefing`'s
+for the player it runs for. The HUD takes the first 3, each cut at 64 bytes; a briefing with no
+`objectives` leaves the HUD as it is.
+
+## Our own extra: briefing music
+
+Needs `"requires": ["music"]`. A briefing (the document's `briefing` or `act.briefing`) may name the song its
+screen plays: `"music":"orc3"`. One of the game's songs, `human1` to `human6`, `orc1` to `orc6`,
+`human_war_room`, `orc_war_room`, `human_victory`, `orc_victory`, `human_defeat`, `orc_defeat`, `disco`, or
+`silence`. Without it the screen plays the war room song for its background, as before. Only the machine
+showing the briefing hears it; the host's networked panel leaves the music alone.

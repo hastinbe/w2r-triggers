@@ -1802,6 +1802,7 @@ fn briefings_and_the_next_scenario() {
             text: "Hold the bridge.\nScore 7.".to_owned(),
             objectives: vec!["Hold the bridge".to_owned(), "Keep 7 footmen alive".to_owned()],
             background: 1,
+            music: None,
         })
     );
     e.on_step(&mut g, 1);
@@ -2059,4 +2060,70 @@ fn objectives_need_their_feature_and_fit_the_hud() {
     assert_eq!(with(req, r#"{"type":"act.objectives","objectives":["{nobody}"]}"#).unwrap_err().0, "unknown_name");
     assert_eq!(with(req, r#"{"type":"act.objectives","objectives":"a"}"#).unwrap_err().0, "bad_type");
     assert_eq!(with(req, r#"{"type":"act.objectives"}"#).unwrap_err().0, "missing_field");
+}
+
+#[test]
+fn a_briefing_names_its_song_when_the_map_asks_for_music() {
+    let mut e = engine(
+        r#","requires":["music"],"briefing":{"text":"Dawn","background":"orc","music":"orc3"}"#,
+        &trigger(r#""P1""#, ALWAYS, r#"{"type":"act.briefing","text":"Dusk","background":"human","music":"silence"}"#),
+    );
+    assert_eq!(e.opening_briefing().unwrap().music, Some("orc3"));
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.briefings.len(), 1);
+    let plain = engine(r#","briefing":{"text":"Dawn","background":"orc"}"#, &trigger(r#""P1""#, r#"{"type":"cond.never"}"#, ""));
+    assert_eq!(plain.opening_briefing().unwrap().music, None);
+}
+
+#[test]
+fn briefing_music_needs_its_feature_and_a_song_the_game_has() {
+    let with = |requires: &str, music: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"briefing":{{"text":"x","background":"human"}},"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{{"type":"act.briefing","text":"x","background":"human","music":{music}}}]}}]}}"#
+        );
+        parse_document(json.as_bytes()).map(|_| ()).map_err(|f| (f.code, f.pointer))
+    };
+    let req = r#","requires":["music"]"#;
+    let at = "/triggers/0/actions/0/music".to_owned();
+    for song in crate::doc::SONGS {
+        assert_eq!(with(req, &format!(r#""{song}""#)), Ok(()), "{song}");
+    }
+    assert_eq!(with("", r#""human1""#), Err(("bad_value", at.clone())), "not asked for in requires");
+    assert_eq!(with(req, r#""human7""#), Err(("bad_value", at.clone())));
+    assert_eq!(with(req, r#""Sound/song.wav""#), Err(("bad_value", at.clone())));
+    assert_eq!(with(req, "3"), Err(("bad_type", at)));
+    let top = r#"{"format":"war2-triggers","gameRules":"keep","briefing":{"text":"x","background":"human","music":"disco"},"triggers":[]}"#;
+    assert_eq!(parse_document(top.as_bytes()).map_err(|f| f.pointer).unwrap_err(), "/briefing/music");
+}
+
+#[test]
+fn briefing_objectives_become_the_hud_objectives_when_the_map_asks_for_them() {
+    let briefing = r#""briefing":{"text":"Dawn","background":"orc","objectives":["Hold {wave}","b","c","d"]}"#;
+    let later = trigger(
+        r#""P1""#,
+        r#"{"type":"cond.elapsed","cmp":"atLeast","n":10}"#,
+        r#"{"type":"act.briefing","text":"Dusk","background":"orc","objectives":["Flee"]},
+           {"type":"act.briefing","text":"No list","background":"orc"}"#,
+    );
+    let vars = r#","vars":[{"name":"wave","initial":2}]"#;
+    let mut e = engine(&format!(r#","requires":["objectives"]{vars},{briefing}"#), &later);
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    // The opening briefing's first three, for every player.
+    assert_eq!(g.hud[0], lines(&["Hold 2", "b", "c"]));
+    assert_eq!(g.hud[1], g.hud[0]);
+    for _ in 0..12 {
+        e.on_step(&mut g, 1);
+    }
+    // A later briefing replaces them for the player it runs for; one without a list leaves them.
+    assert_eq!(g.hud[0], lines(&["Flee"]));
+    assert_eq!(g.hud[1], lines(&["Hold 2", "b", "c"]));
+    // Without the feature a briefing's objectives stay on the briefing.
+    let mut e = engine(&format!("{vars},{briefing}"), &later);
+    let mut g = Fake::new();
+    for _ in 0..12 {
+        e.on_step(&mut g, 1);
+    }
+    assert!(g.hud_told.is_empty());
 }

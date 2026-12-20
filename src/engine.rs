@@ -74,6 +74,8 @@ pub struct BriefingWords {
     pub objectives: Vec<String>,
     /// 0 human, 1 orc, 2 humanExpansion, 3 orcExpansion.
     pub background: u8,
+    /// The song to play while it shows; `None` leaves it to the host (the war room song).
+    pub music: Option<&'static str>,
 }
 
 /// What the engine needs from the game. Players are 0 to 7.
@@ -321,6 +323,10 @@ impl Engine {
     /// RUN-02: the first step of the match.
     fn start(&mut self, game: &dyn Game) {
         self.started = true;
+        // The opening briefing's objectives are every player's HUD objectives from the start.
+        if let Some(list) = self.doc.briefing.as_ref().and_then(|b| self.hud_list(b)) {
+            self.objectives = core::array::from_fn(|_| list.clone());
+        }
         // xorshift32 never leaves 0, so a zero seed gets a fixed non-zero one.
         self.rng = match game.seed() {
             0 => 0x9E37_79B9,
@@ -401,6 +407,16 @@ impl Engine {
             game.timer(None);
         }
         self.show_objectives(game);
+    }
+
+    /// With `requires` `objectives`, a briefing that lists objectives sets the HUD's to its first
+    /// `MAX_HUD_OBJECTIVES` (each cut at `MAX_HUD_OBJECTIVE` bytes when printed); `None` leaves the
+    /// HUD as it is.
+    fn hud_list(&self, b: &crate::doc::Briefing) -> Option<Vec<Vec<TextPart>>> {
+        if self.doc.features & crate::doc::FEATURE_OBJECTIVES == 0 || b.objectives.is_empty() {
+            return None;
+        }
+        Some(b.objectives.iter().take(crate::doc::MAX_HUD_OBJECTIVES).cloned().collect())
     }
 
     /// `act.objectives`: each player's objectives printed again, so a variable in one is shown as
@@ -921,7 +937,7 @@ impl Engine {
             .iter()
             .map(|o| self.print_to(current, o, crate::doc::MAX_OBJECTIVE))
             .collect();
-        BriefingWords { title, text, objectives, background: b.background }
+        BriefingWords { title, text, objectives, background: b.background, music: b.music }
     }
 
     /// TXT-01: the text with each variable printed in decimal, cut at 199 bytes.
@@ -1014,6 +1030,10 @@ impl Engine {
                 if game.is_human(current) {
                     let words = self.briefing_words(current, b);
                     game.briefing(current, &words);
+                }
+                // Its objectives become the HUD's too, as `act.objectives` would set them.
+                if let Some(list) = self.hud_list(b) {
+                    self.objectives[usize::from(current)] = list;
                 }
             }
             Action::NextScenario(ref file) => game.next_scenario(file),
