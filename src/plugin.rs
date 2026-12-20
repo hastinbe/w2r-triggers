@@ -120,7 +120,7 @@ const STATE_GONE: u16 = 7;
 const STATE_INSIDE: u16 = 8;
 const STATE_FINISHED: u16 = 0x80;
 /// Not on the map as a unit that can take an order: inside something, or hidden.
-const STATE_NO_ORDERS: u16 = 0x400f;
+const STATE_NO_ORDERS: u16 = 0x000f;
 /// Movement classes other than land.
 const CLASS_AIR: u8 = 1;
 const CLASS_WATER: u8 = 2;
@@ -921,14 +921,28 @@ impl Game for Live {
                 core::ptr::read_unaligned((self.a.order_handlers + entry * 4) as *const usize);
             let needs = core::ptr::read_unaligned((self.a.order_allowed + entry * 4) as *const u32);
             let attack = core::ptr::read_volatile((self.a.order_attack + entry) as *const u8);
-            if state & STATE_NO_ORDERS != 0
+            static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let refused = state & STATE_NO_ORDERS != 0
                 || flags & KIND_MOBILE == 0
                 || handler == 0
                 || x >= side
                 || y >= side
                 || (attack != 0 && flags & KIND_CAN_ATTACK == 0)
-                || (needs != 0 && (needs & ORDER_IS_SPELL != 0 || flags & needs == 0))
-            {
+                || (needs != 0 && (needs & ORDER_IS_SPELL != 0 || flags & needs == 0));
+            if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+                if let Some(h) = host() {
+                    log(
+                        h,
+                        W2R_LOG_INFO,
+                        &format!(
+                            "order {order} to unit {slot} kind {kind} -> {x},{y}: state {state:#06x} flags {flags:#010x} handler {} needs {needs:#x} attack {attack} side {side}: {}",
+                            handler != 0,
+                            if refused { "refused" } else { "given" }
+                        ),
+                    );
+                }
+            }
+            if refused {
                 return;
             }
             // The game's routine reads the order id from a variable, as when a player's order
