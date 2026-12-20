@@ -21,8 +21,8 @@ pub const MAX_BRIEFING_TITLE: usize = 64;
 /// The most objectives a briefing lists, and the longest one.
 pub const MAX_OBJECTIVES: usize = 8;
 pub const MAX_OBJECTIVE: usize = 120;
-/// The most objectives `act.objectives` shows on the HUD, and the longest one once printed: the
-/// host gives a plugin 4 HUD lines of 64 bytes, and the countdown keeps one.
+/// How many of the objectives the HUD shows, and how much of each: the host gives a plugin 4 HUD
+/// lines of 64 bytes, and the countdown keeps one.
 pub const MAX_HUD_OBJECTIVES: usize = 3;
 pub const MAX_HUD_OBJECTIVE: usize = 64;
 /// The longest next scenario file name (NXT-01).
@@ -761,9 +761,10 @@ pub enum Action {
     Pause {
         on: bool,
     },
-    /// Shows these objectives in the top-left corner of the HUD of the player the trigger runs
-    /// for, in place of the ones shown before; none hides them (`requires` `objectives`). The
-    /// variables in them are printed again at every step.
+    /// Makes these the objectives of the player the trigger runs for, in place of the ones before;
+    /// none clears them (`requires` `objectives`). They show in the top-left corner of the HUD
+    /// (the first `MAX_HUD_OBJECTIVES`), with the variables printed again at every step, and on a
+    /// later briefing that lists none of its own.
     Objectives(Vec<Vec<TextPart>>),
 }
 
@@ -2508,7 +2509,7 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
             names.feature(FEATURE_OBJECTIVES, at)?;
             args(b, at, &["objectives"], &[])?;
             let at = p("objectives");
-            let list = text_list(have(b, "objectives"), &at, names, MAX_HUD_OBJECTIVES, MAX_HUD_OBJECTIVE)?;
+            let list = objective_list(have(b, "objectives"), &at, names)?;
             // An empty line would be no line on the HUD.
             if let Some(i) = list.iter().position(Vec::is_empty) {
                 return fault("bad_value", &format!("{at}/{i}"));

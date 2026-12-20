@@ -181,21 +181,24 @@ Buildings or Total scores: the scores here are the ones the game counts.
 
 Custom scores are not saved with a saved game (like the rest of the engine's state).
 
-## Our own extra: objectives on the HUD
+## Our own extra: the map's objectives
 
 Not in the spec; like the objectives a campaign mission keeps in sight. Needs `"requires": ["objectives"]`.
 
-`{"type":"act.objectives","objectives":["Destroy the orc base","Keep {heroes} heroes alive"]}` shows the
-lines in the top-left corner of the game screen, below the resource bar, one under the other, for the player
-the trigger runs for (on that player's machine only, like `act.text`). They replace the lines shown before;
-`"objectives":[]` hides them. At most 3 lines (the host gives a plugin 4 HUD lines and the countdown keeps
-one), each a one-line text of at most 64 bytes once printed; an empty line is refused. Variables in them are
-printed again at every step, so `{heroes}` shows the value it has now.
+Each player has one objectives list, and the briefing and the HUD show the same list:
 
-With `objectives` in `requires`, a briefing that lists `objectives` (the document's `briefing` or an
-`act.briefing`) also sets the HUD's: the document's for every player from the start, an `act.briefing`'s
-for the player it runs for. The HUD takes the first 3, each cut at 64 bytes; a briefing with no
-`objectives` leaves the HUD as it is.
+- `{"type":"act.objectives","objectives":["Destroy the orc base","Keep {heroes} heroes alive"]}` makes these
+  the objectives of the player the trigger runs for, in place of the ones before; `"objectives":[]` clears
+  them. The limits are a briefing's: at most 8 lines, each one line of at most 120 bytes once printed; an
+  empty line is refused.
+- A briefing that lists `objectives` sets the list too: the document's `briefing` for every player from the
+  start, an `act.briefing` for the player it runs for. A briefing that lists none shows the player's list.
+- The HUD shows the first 3 lines in the top-left corner of the game screen, below the resource bar, each cut
+  at 64 bytes (the host gives a plugin 4 HUD lines of 64 bytes, and the countdown keeps one), on that
+  player's machine only. Variables in them are printed again at every step.
+
+The game's own Objectives screen in the in-game menu is not changed yet: the loader has no call or symbol
+for its text.
 
 ## Our own extra: briefing music
 

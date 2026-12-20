@@ -409,14 +409,13 @@ impl Engine {
         self.show_objectives(game);
     }
 
-    /// With `requires` `objectives`, a briefing that lists objectives sets the HUD's to its first
-    /// `MAX_HUD_OBJECTIVES` (each cut at `MAX_HUD_OBJECTIVE` bytes when printed); `None` leaves the
-    /// HUD as it is.
+    /// With `requires` `objectives`, a briefing that lists objectives makes them the player's
+    /// objectives; `None` leaves them as they are.
     fn hud_list(&self, b: &crate::doc::Briefing) -> Option<Vec<Vec<TextPart>>> {
         if self.doc.features & crate::doc::FEATURE_OBJECTIVES == 0 || b.objectives.is_empty() {
             return None;
         }
-        Some(b.objectives.iter().take(crate::doc::MAX_HUD_OBJECTIVES).cloned().collect())
+        Some(b.objectives.clone())
     }
 
     /// `act.objectives`: each player's objectives printed again, so a variable in one is shown as
@@ -429,6 +428,7 @@ impl Engine {
             }
             let lines: Vec<String> = self.objectives[i]
                 .iter()
+                .take(crate::doc::MAX_HUD_OBJECTIVES)
                 .map(|o| self.print_to(p, o, crate::doc::MAX_HUD_OBJECTIVE))
                 .collect();
             if lines != self.objectives_shown[i] {
@@ -1027,13 +1027,20 @@ impl Engine {
                 // A local action: shown for a person's own trigger only, and by the game it is for
                 // (the game checks `player` against its local player). Nothing of the game's state
                 // changes, so the machines stay in step.
-                if game.is_human(current) {
-                    let words = self.briefing_words(current, b);
-                    game.briefing(current, &words);
+                // Its objectives become the player's, as `act.objectives` would set them; one
+                // that lists none shows the player's own.
+                if let Some(set) = self.hud_list(b) {
+                    self.objectives[list] = set;
                 }
-                // Its objectives become the HUD's too, as `act.objectives` would set them.
-                if let Some(list) = self.hud_list(b) {
-                    self.objectives[usize::from(current)] = list;
+                if game.is_human(current) {
+                    let mut words = self.briefing_words(current, b);
+                    if b.objectives.is_empty() && self.doc.features & crate::doc::FEATURE_OBJECTIVES != 0 {
+                        words.objectives = self.objectives[list]
+                            .iter()
+                            .map(|o| self.print_to(current, o, crate::doc::MAX_OBJECTIVE))
+                            .collect();
+                    }
+                    game.briefing(current, &words);
                 }
             }
             Action::NextScenario(ref file) => game.next_scenario(file),

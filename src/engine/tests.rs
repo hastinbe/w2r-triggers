@@ -2035,7 +2035,7 @@ fn objectives_show_on_the_hud_of_the_player_the_trigger_runs_for_and_follow_the_
 }
 
 #[test]
-fn objectives_need_their_feature_and_fit_the_hud() {
+fn objectives_need_their_feature_and_the_briefings_limits() {
     let with = |requires: &str, block: &str| {
         let json = format!(
             r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"vars":[{{"name":"wave"}}],"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{block}]}}]}}"#
@@ -2048,10 +2048,12 @@ fn objectives_need_their_feature_and_fit_the_hud() {
     assert_eq!(with(req, ok), Ok(()));
     assert_eq!(with(req, r#"{"type":"act.objectives","objectives":[]}"#), Ok(()));
     assert_eq!(with("", ok), Err(("bad_value", at(0) + "/type")), "not asked for in requires");
-    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":["a","b","c","d"]}"#).unwrap_err().0, "too_many");
-    let long = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(65));
+    let eight = r#"{"type":"act.objectives","objectives":["a","b","c","d","e","f","g","h"]}"#;
+    assert_eq!(with(req, eight), Ok(()));
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":["a","b","c","d","e","f","g","h","i"]}"#).unwrap_err().0, "too_many");
+    let long = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(121));
     assert_eq!(with(req, &long).unwrap_err().0, "bad_value");
-    let fits = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(64));
+    let fits = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(120));
     assert_eq!(with(req, &fits), Ok(()));
     assert_eq!(
         with(req, r#"{"type":"act.objectives","objectives":["a",""]}"#),
@@ -2126,4 +2128,25 @@ fn briefing_objectives_become_the_hud_objectives_when_the_map_asks_for_them() {
         e.on_step(&mut g, 1);
     }
     assert!(g.hud_told.is_empty());
+}
+
+#[test]
+fn one_objectives_list_feeds_the_hud_and_a_briefing_without_its_own() {
+    let long = "y".repeat(70);
+    let mut e = engine(
+        r#","requires":["objectives"]"#,
+        &trigger(
+            r#""P1""#,
+            ALWAYS,
+            &format!(
+                r#"{{"type":"act.objectives","objectives":["a","b","c","{long}"]}},
+                   {{"type":"act.briefing","text":"Now","background":"orc"}}"#
+            ),
+        ),
+    );
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    // The HUD shows the first three; the briefing lists all four, whole.
+    assert_eq!(g.hud[0], lines(&["a", "b", "c"]));
+    assert_eq!(g.objectives, [lines(&["a", "b", "c", &long])]);
 }
