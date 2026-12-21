@@ -74,6 +74,8 @@ pub struct BriefingWords {
     pub objectives: Vec<String>,
     /// 0 human, 1 orc, 2 humanExpansion, 3 orcExpansion.
     pub background: u8,
+    /// The song to play while it shows; `None` leaves it to the host (the war room song).
+    pub music: Option<&'static str>,
 }
 
 /// What the engine needs from the game. Players are 0 to 7.
@@ -173,6 +175,13 @@ pub trait Game {
     fn play_sound(&mut self, player: u8, name: &str);
     /// Pauses or resumes the game on every machine at once.
     fn set_paused(&mut self, on: bool);
+    /// Shows these objectives, one line each, in the top-left corner of the HUD of the machine
+    /// whose local player is `player`, in place of the ones shown before; none hides them (a
+    /// local action). Called only when the lines change.
+    fn objectives(&mut self, player: u8, lines: &[String]);
+    /// The same list in full (up to 8 lines of 120 bytes, as printed now), for the game's Objectives
+    /// dialog; an empty list gives the game's own text back. Called when the full list changes.
+    fn objectives_full(&mut self, _player: u8, _lines: &[String]) {}
 }
 
 /// A location as the match has it: `act.location` can move one off the map (LOC-03).
@@ -220,6 +229,10 @@ pub struct Engine {
     timer_paused: bool,
     /// The custom score of each player (`act.score`).
     scores: [u32; 8],
+    /// The objectives each player is shown (`act.objectives`), and the lines last printed from them.
+    objectives: [Vec<Vec<TextPart>>; 8],
+    objectives_shown: [Vec<String>; 8],
+    objectives_full_shown: [Vec<String>; 8],
     rng: u32,
     finished: [bool; 8],
     /// What this cycle's actions decided for each player: `Some(true)` is a victory.
@@ -262,6 +275,9 @@ impl Engine {
             timer: 0,
             timer_paused: false,
             scores: [0; 8],
+            objectives: Default::default(),
+            objectives_shown: Default::default(),
+            objectives_full_shown: Default::default(),
             rng: 0,
             finished: [false; 8],
             results: [None; 8],
@@ -298,7 +314,7 @@ impl Engine {
     }
 
     /// The optional features the document asks for, as `FEATURE_` bits.
-    pub fn features(&self) -> u8 {
+    pub fn features(&self) -> u16 {
         self.doc.features
     }
 
@@ -317,6 +333,10 @@ impl Engine {
     /// RUN-02: the first step of the match.
     fn start(&mut self, game: &dyn Game) {
         self.started = true;
+        // The opening briefing's objectives are every player's HUD objectives from the start.
+        if let Some(list) = self.doc.briefing.as_ref().and_then(|b| self.hud_list(b)) {
+            self.objectives = core::array::from_fn(|_| list.clone());
+        }
         // xorshift32 never leaves 0, so a zero seed gets a fixed non-zero one.
         self.rng = match game.seed() {
             0 => 0x9E37_79B9,
@@ -395,6 +415,41 @@ impl Engine {
             game.timer(Some(self.timer));
         } else if shown {
             game.timer(None);
+        }
+        self.show_objectives(game);
+    }
+
+    /// With `requires` `objectives`, a briefing that lists objectives makes them the player's
+    /// objectives; `None` leaves them as they are.
+    fn hud_list(&self, b: &crate::doc::Briefing) -> Option<Vec<Vec<TextPart>>> {
+        if self.doc.features & crate::doc::FEATURE_OBJECTIVES == 0 || b.objectives.is_empty() {
+            return None;
+        }
+        Some(b.objectives.clone())
+    }
+
+    /// `act.objectives`: each player's objectives printed again, so a variable in one is shown as
+    /// it is now; the game is told only when a line changes.
+    fn show_objectives(&mut self, game: &mut dyn Game) {
+        for p in 0..8u8 {
+            let i = usize::from(p);
+            if self.objectives[i].is_empty() && self.objectives_shown[i].is_empty() && self.objectives_full_shown[i].is_empty() {
+                continue;
+            }
+            let lines: Vec<String> = self.objectives[i]
+                .iter()
+                .take(crate::doc::MAX_HUD_OBJECTIVES)
+                .map(|o| self.print_to(p, o, crate::doc::MAX_HUD_OBJECTIVE))
+                .collect();
+            if lines != self.objectives_shown[i] {
+                game.objectives(p, &lines);
+                self.objectives_shown[i] = lines;
+            }
+            let full: Vec<String> = self.objectives[i].iter().map(|o| self.print_to(p, o, crate::doc::MAX_OBJECTIVE)).collect();
+            if full != self.objectives_full_shown[i] {
+                game.objectives_full(p, &full);
+                self.objectives_full_shown[i] = full;
+            }
         }
     }
 
@@ -917,7 +972,7 @@ impl Engine {
             .iter()
             .map(|o| self.print_to(current, o, crate::doc::MAX_OBJECTIVE))
             .collect();
-        BriefingWords { title, text, objectives, background: b.background }
+        BriefingWords { title, text, objectives, background: b.background, music: b.music }
     }
 
     /// TXT-01: the text with each variable printed in decimal, cut at 199 bytes.
@@ -1007,8 +1062,19 @@ impl Engine {
                 // A local action: shown for a person's own trigger only, and by the game it is for
                 // (the game checks `player` against its local player). Nothing of the game's state
                 // changes, so the machines stay in step.
+                // Its objectives become the player's, as `act.objectives` would set them; one
+                // that lists none shows the player's own.
+                if let Some(set) = self.hud_list(b) {
+                    self.objectives[list] = set;
+                }
                 if game.is_human(current) {
-                    let words = self.briefing_words(current, b);
+                    let mut words = self.briefing_words(current, b);
+                    if b.objectives.is_empty() && self.doc.features & crate::doc::FEATURE_OBJECTIVES != 0 {
+                        words.objectives = self.objectives[list]
+                            .iter()
+                            .map(|o| self.print_to(current, o, crate::doc::MAX_OBJECTIVE))
+                            .collect();
+                    }
                     game.briefing(current, &words);
                 }
             }
@@ -1438,6 +1504,8 @@ impl Engine {
                 }
             }
             Action::Pause { on } => game.set_paused(on),
+            // Shown when the step ends, with the variables as they are then.
+            Action::Objectives(ref lines) => self.objectives[list] = lines.clone(),
             Action::Ai { player, script } => {
                 for p in self.players(game, current, player) {
                     game.start_ai(p, script);

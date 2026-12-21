@@ -18,11 +18,11 @@ What a document may use today:
 | | |
 |---|---|
 | Conditions | `cond.always`, `cond.never`, `cond.elapsed`, `cond.timer`, `cond.switch`, `cond.var`, `cond.accumulate`, `cond.mem`, `cond.command`, `cond.commandMost`, `cond.commandLeast`, `cond.kills`, `cond.score`, `cond.rank`, `cond.opponents`, `cond.allied`, `cond.unit.alive`, `cond.unit.in`, `cond.unit.type`, `cond.unit.owner`, `cond.unit.hp`, `cond.unit.mana`, `cond.unit.same` |
-| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai`, `act.center`, `act.ping`, `act.sound`, `act.pause`, `act.score` |
+| Actions | `act.victory`, `act.defeat`, `act.preserve`, `act.wait`, `act.comment`, `act.text`, `act.switch`, `act.var`, `act.var.copy`, `act.resources`, `act.mem`, `act.timer`, `act.timer.pause`, `act.timer.resume`, `act.location`, `act.create`, `act.kill`, `act.remove`, `act.give`, `act.move`, `act.order`, `act.cast`, `act.hp`, `act.mana`, `act.invincible`, `act.mine`, `act.transform`, `act.uvar.set`, `act.uvar.copy`, `act.uvar.clear`, `act.alliance`, `act.vision`, `act.reveal`, `act.allow`, `act.terrain`, `act.ai`, `act.center`, `act.ping`, `act.sound`, `act.pause`, `act.score`, `act.objectives` |
 | Players | `P1` to `P8`, `Current`, `All`, `Humans`, `Computers`, `Allies`, `Foes`; `Neutral` where units are counted, selected or given |
 | Numbers | a number, `{"var": ...}` for a variable's value when the block runs, or in `act.var.copy` a memory value, a count, a unit's field or a random number |
 | Units | a type id, `any`, `men`, `buildings`, `workers`; selections by player, type, location, `where` filters and count, or the unit a unit variable holds |
-| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
+| Top level | `cycleTicks`, `gameRules`, `requires` (`timer`, `invincible`, `commandMost`, `terrain`, `aiScripts`, `cues`, `pause`, `score`, `objectives`, `music`), `locations`, `switches`, `vars`, `unitVars` (with `placed`) |
 
 A section may be stored deflated (header flag bit 0, a zlib stream of the JSON). The size limit applies to the inflated JSON, so a small stored section cannot expand past it.
 
@@ -180,3 +180,30 @@ Buildings or Total scores: the scores here are the ones the game counts.
   matching units there than each other player in the game; a tie is false.
 
 Custom scores are not saved with a saved game (like the rest of the engine's state).
+
+## Our own extra: the map's objectives
+
+Not in the spec; like the objectives a campaign mission keeps in sight. Needs `"requires": ["objectives"]`.
+
+Each player has one objectives list, and the briefing and the HUD show the same list:
+
+- `{"type":"act.objectives","objectives":["Destroy the orc base","Keep {heroes} heroes alive"]}` makes these
+  the objectives of the player the trigger runs for, in place of the ones before; `"objectives":[]` clears
+  them. The limits are a briefing's: at most 8 lines, each one line of at most 120 bytes once printed; an
+  empty line is refused.
+- A briefing that lists `objectives` sets the list too: the document's `briefing` for every player from the
+  start, an `act.briefing` for the player it runs for. A briefing that lists none shows the player's list.
+- The HUD shows the first 3 lines in the top-left corner of the game screen, below the resource bar, each cut
+  at 64 bytes (the host gives a plugin 4 HUD lines of 64 bytes, and the countdown keeps one), on that
+  player's machine only. Variables in them are printed again at every step.
+
+The game's own Objectives screen in the in-game menu is not changed yet: the loader has no call or symbol
+for its text.
+
+## Our own extra: briefing music
+
+Needs `"requires": ["music"]`. A briefing (the document's `briefing` or `act.briefing`) may name the song its
+screen plays: `"music":"orc3"`. One of the game's songs, `human1` to `human6`, `orc1` to `orc6`,
+`human_war_room`, `orc_war_room`, `human_victory`, `orc_victory`, `human_defeat`, `orc_defeat`, `disco`, or
+`silence`. Without it the screen plays the war room song for its background, as before. Only the machine
+showing the briefing hears it; the host's networked panel leaves the music alone.

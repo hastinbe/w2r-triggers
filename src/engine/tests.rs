@@ -47,6 +47,10 @@ struct Fake {
     ai: Vec<(u8, u8)>,
     cues: Vec<String>,
     paused: Vec<bool>,
+    /// The objectives each player's HUD shows, and each time the game was told, as (player, lines).
+    hud: [Vec<String>; 8],
+    hud_told: Vec<(u8, Vec<String>)>,
+    full_told: Vec<(u8, Vec<String>)>,
 }
 
 impl Fake {
@@ -86,6 +90,9 @@ impl Fake {
             ai: Vec::new(),
             cues: Vec::new(),
             paused: Vec::new(),
+            hud: Default::default(),
+            hud_told: Vec::new(),
+            full_told: Vec::new(),
         }
     }
 }
@@ -320,6 +327,13 @@ impl Game for Fake {
     }
     fn set_paused(&mut self, on: bool) {
         self.paused.push(on);
+    }
+    fn objectives(&mut self, player: u8, lines: &[String]) {
+        self.hud[usize::from(player)] = lines.to_vec();
+        self.hud_told.push((player, lines.to_vec()));
+    }
+    fn objectives_full(&mut self, player: u8, lines: &[String]) {
+        self.full_told.push((player, lines.to_vec()));
     }
 }
 
@@ -1819,6 +1833,7 @@ fn briefings_and_the_next_scenario() {
             text: "Hold the bridge.\nScore 7.".to_owned(),
             objectives: vec!["Hold the bridge".to_owned(), "Keep 7 footmen alive".to_owned()],
             background: 1,
+            music: None,
         })
     );
     e.on_step(&mut g, 1);
@@ -2001,4 +2016,192 @@ fn score_and_rank_blocks_need_the_score_feature() {
     assert!(with(score, r#"{"type":"cond.rank","of":"score","rank":"most"}"#).is_err());
     assert!(with(score, r#"{"type":"cond.rank","of":"kills","rank":"best"}"#).is_err());
     assert!(with(score, r#"{"type":"cond.score","player":"P1","cmp":"atLeast","n":10}"#).is_ok());
+}
+
+fn lines(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|&l| l.to_owned()).collect()
+}
+
+#[test]
+fn objectives_show_on_the_hud_of_the_player_the_trigger_runs_for_and_follow_the_variables() {
+    let mut e = engine(
+        r#","requires":["objectives"],"vars":[{"name":"wave","initial":3},{"name":"score","scope":"player","initial":7}]"#,
+        &[
+            trigger(
+                r#""P1""#,
+                ALWAYS,
+                r#"{"type":"act.objectives","objectives":["Survive {wave} waves","Score {score} of 10"]},
+                   {"type":"act.wait","n":5},{"type":"act.var","var":"wave","mod":"add","n":1},
+                   {"type":"act.wait","n":5},{"type":"act.objectives","objectives":[]}"#,
+            ),
+            trigger(r#""P2""#, ALWAYS, r#"{"type":"act.objectives","objectives":["Guard {score:P1}"]}"#),
+        ]
+        .join(","),
+    );
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.hud[0], lines(&["Survive 3 waves", "Score 7 of 10"]));
+    assert_eq!(g.hud[1], lines(&["Guard 7"]));
+    assert!(g.hud[2..].iter().all(Vec::is_empty));
+    // Nothing changed: the game is not told again.
+    e.on_step(&mut g, 1);
+    assert_eq!(g.hud_told.len(), 2);
+    // The variable changes and the line with it, without running the action again.
+    for _ in 0..5 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!(g.hud[0], lines(&["Survive 4 waves", "Score 7 of 10"]));
+    assert_eq!(g.hud[1], lines(&["Guard 7"]));
+    assert_eq!(g.hud_told.len(), 3);
+    // An empty list hides them.
+    for _ in 0..5 {
+        e.on_step(&mut g, 1);
+    }
+    assert!(g.hud[0].is_empty());
+    assert_eq!(g.hud_told.len(), 4);
+    for _ in 0..5 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!(g.hud_told.len(), 4);
+}
+
+#[test]
+fn the_objectives_dialog_gets_every_line_in_full_and_the_hud_only_the_first_three() {
+    let mut e = engine(
+        r#","requires":["objectives"],"vars":[{"name":"n","initial":1}]"#,
+        &trigger(
+            r#""P1""#,
+            ALWAYS,
+            r#"{"type":"act.objectives","objectives":["a {n}","b","c","d","e"]},{"type":"act.wait","n":3},{"type":"act.var","var":"n","mod":"add","n":1}"#,
+        ),
+    );
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.hud[0], lines(&["a 1", "b", "c"]));
+    assert_eq!(g.full_told, vec![(0, lines(&["a 1", "b", "c", "d", "e"]))]);
+    // Unchanged: not told again. A variable changes a line: told once more.
+    e.on_step(&mut g, 1);
+    assert_eq!(g.full_told.len(), 1);
+    for _ in 0..3 {
+        e.on_step(&mut g, 1);
+    }
+    assert_eq!(g.full_told.len(), 2);
+    assert_eq!(g.full_told[1].1[0], "a 2");
+}
+
+#[test]
+fn objectives_need_their_feature_and_the_briefings_limits() {
+    let with = |requires: &str, block: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"vars":[{{"name":"wave"}}],"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{block}]}}]}}"#
+        );
+        parse_document(json.as_bytes()).map(|_| ()).map_err(|f| (f.code, f.pointer))
+    };
+    let at = |i: usize| format!("/triggers/0/actions/{i}");
+    let req = r#","requires":["objectives"]"#;
+    let ok = r#"{"type":"act.objectives","objectives":["Kill {wave}","b","c"]}"#;
+    assert_eq!(with(req, ok), Ok(()));
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":[]}"#), Ok(()));
+    assert_eq!(with("", ok), Err(("bad_value", at(0) + "/type")), "not asked for in requires");
+    let eight = r#"{"type":"act.objectives","objectives":["a","b","c","d","e","f","g","h"]}"#;
+    assert_eq!(with(req, eight), Ok(()));
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":["a","b","c","d","e","f","g","h","i"]}"#).unwrap_err().0, "too_many");
+    let long = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(121));
+    assert_eq!(with(req, &long).unwrap_err().0, "bad_value");
+    let fits = format!(r#"{{"type":"act.objectives","objectives":["{}"]}}"#, "x".repeat(120));
+    assert_eq!(with(req, &fits), Ok(()));
+    assert_eq!(
+        with(req, r#"{"type":"act.objectives","objectives":["a",""]}"#),
+        Err(("bad_value", at(0) + "/objectives/1"))
+    );
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":["{nobody}"]}"#).unwrap_err().0, "unknown_name");
+    assert_eq!(with(req, r#"{"type":"act.objectives","objectives":"a"}"#).unwrap_err().0, "bad_type");
+    assert_eq!(with(req, r#"{"type":"act.objectives"}"#).unwrap_err().0, "missing_field");
+}
+
+#[test]
+fn a_briefing_names_its_song_when_the_map_asks_for_music() {
+    let mut e = engine(
+        r#","requires":["music"],"briefing":{"text":"Dawn","background":"orc","music":"orc3"}"#,
+        &trigger(r#""P1""#, ALWAYS, r#"{"type":"act.briefing","text":"Dusk","background":"human","music":"silence"}"#),
+    );
+    assert_eq!(e.opening_briefing().unwrap().music, Some("orc3"));
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    assert_eq!(g.briefings.len(), 1);
+    let plain = engine(r#","briefing":{"text":"Dawn","background":"orc"}"#, &trigger(r#""P1""#, r#"{"type":"cond.never"}"#, ""));
+    assert_eq!(plain.opening_briefing().unwrap().music, None);
+}
+
+#[test]
+fn briefing_music_needs_its_feature_and_a_song_the_game_has() {
+    let with = |requires: &str, music: &str| {
+        let json = format!(
+            r#"{{"format":"war2-triggers","gameRules":"keep"{requires},"briefing":{{"text":"x","background":"human"}},"triggers":[{{"players":["P1"],"conditions":[{{"type":"cond.always"}}],"actions":[{{"type":"act.briefing","text":"x","background":"human","music":{music}}}]}}]}}"#
+        );
+        parse_document(json.as_bytes()).map(|_| ()).map_err(|f| (f.code, f.pointer))
+    };
+    let req = r#","requires":["music"]"#;
+    let at = "/triggers/0/actions/0/music".to_owned();
+    for song in crate::doc::SONGS {
+        assert_eq!(with(req, &format!(r#""{song}""#)), Ok(()), "{song}");
+    }
+    assert_eq!(with("", r#""human1""#), Err(("bad_value", at.clone())), "not asked for in requires");
+    assert_eq!(with(req, r#""human7""#), Err(("bad_value", at.clone())));
+    assert_eq!(with(req, r#""Sound/song.wav""#), Err(("bad_value", at.clone())));
+    assert_eq!(with(req, "3"), Err(("bad_type", at)));
+    let top = r#"{"format":"war2-triggers","gameRules":"keep","briefing":{"text":"x","background":"human","music":"disco"},"triggers":[]}"#;
+    assert_eq!(parse_document(top.as_bytes()).map_err(|f| f.pointer).unwrap_err(), "/briefing/music");
+}
+
+#[test]
+fn briefing_objectives_become_the_hud_objectives_when_the_map_asks_for_them() {
+    let briefing = r#""briefing":{"text":"Dawn","background":"orc","objectives":["Hold {wave}","b","c","d"]}"#;
+    let later = trigger(
+        r#""P1""#,
+        r#"{"type":"cond.elapsed","cmp":"atLeast","n":10}"#,
+        r#"{"type":"act.briefing","text":"Dusk","background":"orc","objectives":["Flee"]},
+           {"type":"act.briefing","text":"No list","background":"orc"}"#,
+    );
+    let vars = r#","vars":[{"name":"wave","initial":2}]"#;
+    let mut e = engine(&format!(r#","requires":["objectives"]{vars},{briefing}"#), &later);
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    // The opening briefing's first three, for every player.
+    assert_eq!(g.hud[0], lines(&["Hold 2", "b", "c"]));
+    assert_eq!(g.hud[1], g.hud[0]);
+    for _ in 0..12 {
+        e.on_step(&mut g, 1);
+    }
+    // A later briefing replaces them for the player it runs for; one without a list leaves them.
+    assert_eq!(g.hud[0], lines(&["Flee"]));
+    assert_eq!(g.hud[1], lines(&["Hold 2", "b", "c"]));
+    // Without the feature a briefing's objectives stay on the briefing.
+    let mut e = engine(&format!("{vars},{briefing}"), &later);
+    let mut g = Fake::new();
+    for _ in 0..12 {
+        e.on_step(&mut g, 1);
+    }
+    assert!(g.hud_told.is_empty());
+}
+
+#[test]
+fn one_objectives_list_feeds_the_hud_and_a_briefing_without_its_own() {
+    let long = "y".repeat(70);
+    let mut e = engine(
+        r#","requires":["objectives"]"#,
+        &trigger(
+            r#""P1""#,
+            ALWAYS,
+            &format!(
+                r#"{{"type":"act.objectives","objectives":["a","b","c","{long}"]}},
+                   {{"type":"act.briefing","text":"Now","background":"orc"}}"#
+            ),
+        ),
+    );
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    // The HUD shows the first three; the briefing lists all four, whole.
+    assert_eq!(g.hud[0], lines(&["a", "b", "c"]));
+    assert_eq!(g.objectives, [lines(&["a", "b", "c", &long])]);
 }

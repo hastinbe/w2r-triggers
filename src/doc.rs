@@ -21,6 +21,10 @@ pub const MAX_BRIEFING_TITLE: usize = 64;
 /// The most objectives a briefing lists, and the longest one.
 pub const MAX_OBJECTIVES: usize = 8;
 pub const MAX_OBJECTIVE: usize = 120;
+/// How many of the objectives the HUD shows, and how much of each: the host gives a plugin 4 HUD
+/// lines of 64 bytes, and the countdown keeps one.
+pub const MAX_HUD_OBJECTIVES: usize = 3;
+pub const MAX_HUD_OBJECTIVE: usize = 64;
 /// The longest next scenario file name (NXT-01).
 pub const MAX_SCENARIO_FILE: usize = 64;
 
@@ -33,7 +37,34 @@ pub struct Briefing {
     pub background: u8,
     /// The objectives listed beside the text: up to `MAX_OBJECTIVES` short lines (BRF-01).
     pub objectives: Vec<Vec<TextPart>>,
+    /// The song played while it shows, one of [`SONGS`] (`requires` `music`); `None` is the
+    /// game's war room song for the background.
+    pub music: Option<&'static str>,
 }
+
+/// The game's songs by the host's ids, and `silence` for none.
+pub const SONGS: [&str; 20] = [
+    "human1",
+    "human2",
+    "human3",
+    "human4",
+    "human5",
+    "human6",
+    "orc1",
+    "orc2",
+    "orc3",
+    "orc4",
+    "orc5",
+    "orc6",
+    "human_war_room",
+    "orc_war_room",
+    "human_victory",
+    "orc_victory",
+    "human_defeat",
+    "orc_defeat",
+    "disco",
+    "silence",
+];
 
 /// Why a document is refused: a validation code (VAL-01) and a JSON pointer to the place.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,18 +364,30 @@ pub enum Terrain {
 }
 
 /// Optional features (spec §8.1), as bits of [`Document::features`].
-pub const FEATURE_TIMER: u8 = 1;
-pub const FEATURE_INVINCIBLE: u8 = 2;
-pub const FEATURE_COMMAND_MOST: u8 = 4;
-pub const FEATURE_TERRAIN: u8 = 8;
-pub const FEATURE_AI: u8 = 16;
-pub const FEATURE_CUES: u8 = 32;
-pub const FEATURE_PAUSE: u8 = 64;
-pub const FEATURE_SCORE: u8 = 128;
+pub const FEATURE_TIMER: u16 = 1;
+pub const FEATURE_INVINCIBLE: u16 = 2;
+pub const FEATURE_COMMAND_MOST: u16 = 4;
+pub const FEATURE_TERRAIN: u16 = 8;
+pub const FEATURE_AI: u16 = 16;
+pub const FEATURE_CUES: u16 = 32;
+pub const FEATURE_PAUSE: u16 = 64;
+pub const FEATURE_SCORE: u16 = 128;
+pub const FEATURE_OBJECTIVES: u16 = 256;
+pub const FEATURE_MUSIC: u16 = 512;
 /// The optional features this engine runs (OPT-02).
-pub const FEATURES: u8 =
-    FEATURE_TIMER | FEATURE_INVINCIBLE | FEATURE_COMMAND_MOST | FEATURE_TERRAIN | FEATURE_AI | FEATURE_CUES | FEATURE_PAUSE | FEATURE_SCORE;
-const FEATURE_NAMES: [(&str, u8); 8] = [
+pub const FEATURES: u16 = FEATURE_TIMER
+    | FEATURE_INVINCIBLE
+    | FEATURE_COMMAND_MOST
+    | FEATURE_TERRAIN
+    | FEATURE_AI
+    | FEATURE_CUES
+    | FEATURE_PAUSE
+    | FEATURE_SCORE
+    | FEATURE_OBJECTIVES
+    | FEATURE_MUSIC;
+const FEATURE_NAMES: [(&str, u16); 10] = [
+    ("music", FEATURE_MUSIC),
+    ("objectives", FEATURE_OBJECTIVES),
     ("score", FEATURE_SCORE),
     ("cues", FEATURE_CUES),
     ("pause", FEATURE_PAUSE),
@@ -718,6 +761,11 @@ pub enum Action {
     Pause {
         on: bool,
     },
+    /// Makes these the objectives of the player the trigger runs for, in place of the ones before;
+    /// none clears them (`requires` `objectives`). They show in the top-left corner of the HUD
+    /// (the first `MAX_HUD_OBJECTIVES`), with the variables printed again at every step, and on a
+    /// later briefing that lists none of its own.
+    Objectives(Vec<Vec<TextPart>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -742,7 +790,7 @@ pub struct Document {
     /// The `where` lists of the selections, each 1 to 8 filters long.
     pub filters: Vec<Vec<Where>>,
     /// The optional features the document asks for (`requires`), as `FEATURE_` bits.
-    pub features: u8,
+    pub features: u16,
     /// BRF-02: shown before the first step of a single-player match.
     pub briefing: Option<Briefing>,
     pub triggers: Vec<Trigger>,
@@ -828,7 +876,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     let mut locations = Vec::new();
     let mut vars = Vec::new();
     let mut unit_vars = Vec::new();
-    let mut features = 0u8;
+    let mut features = 0u16;
     for key in ["requires", "locations", "switches", "vars", "unitVars"] {
         let Some(v) = root.get(key) else { continue };
         let at = format!("/{key}");
@@ -899,11 +947,11 @@ fn briefing_block(b: &Value, at: &str, names: &Names, top: bool) -> Result<Brief
         keys(
             b,
             at,
-            &["title", "text", "background", "objectives"],
+            &["title", "text", "background", "objectives", "music"],
             &["text", "background"],
         )?;
     } else {
-        args(b, at, &["text", "background"], &["title", "objectives"])?;
+        args(b, at, &["text", "background"], &["title", "objectives", "music"])?;
     }
     Ok(Briefing {
         title: match b.get("title") {
@@ -915,6 +963,20 @@ fn briefing_block(b: &Value, at: &str, names: &Names, top: bool) -> Result<Brief
         objectives: match b.get("objectives") {
             None => Vec::new(),
             Some(v) => objective_list(v, &p("objectives"), names)?,
+        },
+        music: match b.get("music") {
+            None => None,
+            Some(v) => {
+                // OPT-01, as `Names::feature` does it for a block.
+                if names.features & FEATURE_MUSIC == 0 {
+                    return fault("bad_value", &p("music"));
+                }
+                let song = text(v, &p("music"))?;
+                match SONGS.iter().find(|&&id| id == song) {
+                    Some(&id) => Some(id),
+                    None => return fault("bad_value", &p("music")),
+                }
+            }
         },
     })
 }
@@ -942,14 +1004,14 @@ struct Names<'a> {
     locations: &'a [Location],
     vars: &'a [Var],
     unit_vars: &'a [UnitVar],
-    features: u8,
+    features: u16,
     /// The `where` lists read so far; they end up in [`Document::filters`].
     filters: RefCell<Vec<Vec<Where>>>,
 }
 
 impl Names<'_> {
     /// OPT-01: a block of an optional feature the document does not list is `bad_value`.
-    fn feature(&self, bit: u8, at: &str) -> Result<(), Fault> {
+    fn feature(&self, bit: u16, at: &str) -> Result<(), Fault> {
         if self.features & bit == 0 {
             return fault("bad_value", &format!("{at}/type"));
         }
@@ -958,8 +1020,8 @@ impl Names<'_> {
 }
 
 /// `requires` (OPT-01): each a known feature, once; one this engine does not run fails the load.
-fn feature_list(items: &[Value], at: &str) -> Result<u8, Fault> {
-    let mut features = 0u8;
+fn feature_list(items: &[Value], at: &str) -> Result<u16, Fault> {
+    let mut features = 0u16;
     for (i, item) in items.iter().enumerate() {
         let at = format!("{at}/{i}");
         let bit = choice(item, &at, &FEATURE_NAMES)?;
@@ -2443,6 +2505,17 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
             args(b, at, &[], &[])?;
             Action::Pause { on: true }
         }
+        "act.objectives" => {
+            names.feature(FEATURE_OBJECTIVES, at)?;
+            args(b, at, &["objectives"], &[])?;
+            let at = p("objectives");
+            let list = objective_list(have(b, "objectives"), &at, names)?;
+            // An empty line would be no line on the HUD.
+            if let Some(i) = list.iter().position(Vec::is_empty) {
+                return fault("bad_value", &format!("{at}/{i}"));
+            }
+            Action::Objectives(list)
+        }
         k if LATER_ACTIONS.contains(&k) => return fault("unsupported", &p("type")),
         _ => return fault("unknown_block", &p("type")),
     })
@@ -2458,15 +2531,20 @@ mod tests;
 /// BRF-01: a briefing's objectives, up to `MAX_OBJECTIVES` lines of text (variables allowed), each
 /// at most `MAX_OBJECTIVE` bytes once printed.
 fn objective_list(v: &Value, at: &str, names: &Names) -> Result<Vec<Vec<TextPart>>, Fault> {
+    text_list(v, at, names, MAX_OBJECTIVES, MAX_OBJECTIVE)
+}
+
+/// Up to `most` one-line texts (variables allowed), each at most `max` bytes once printed.
+fn text_list(v: &Value, at: &str, names: &Names, most: usize, max: usize) -> Result<Vec<Vec<TextPart>>, Fault> {
     let Some(items) = v.as_array() else {
         return fault("bad_type", at);
     };
-    if items.len() > MAX_OBJECTIVES {
+    if items.len() > most {
         return fault("too_many", at);
     }
     items
         .iter()
         .enumerate()
-        .map(|(i, item)| template_limit(item, &format!("{at}/{i}"), names, false, MAX_OBJECTIVE))
+        .map(|(i, item)| template_limit(item, &format!("{at}/{i}"), names, false, max))
         .collect()
 }

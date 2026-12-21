@@ -64,6 +64,12 @@ static PACE: Mutex<Option<(Instant, u32, f32)>> = Mutex::new(None);
 const DEFAULT_PACE: f32 = 75.0;
 /// The HUD line the countdown is shown on.
 const TIMER_KEY: &str = "countdown";
+/// The HUD lines `act.objectives` shows the objectives on, top left, one each.
+const OBJECTIVE_KEYS: [&str; doc::MAX_HUD_OBJECTIVES] = ["objective1", "objective2", "objective3"];
+
+/// A briefing's `music` is set as the host's briefing song; given back when a briefing has none
+/// and when the map's engine goes.
+static BRIEFING_MUSIC: AtomicBool = AtomicBool::new(false);
 
 /// The map's `UNIT` section as (x, y, type, owner), kept from the map's load for UV-03.
 static PLACED: Mutex<Vec<(u16, u16, u8, u8)>> = Mutex::new(Vec::new());
@@ -1411,6 +1417,19 @@ impl Game for Live {
         }
     }
 
+    fn objectives(&mut self, player: u8, lines: &[String]) {
+        // Local, like a text: only on the machine whose local player they are for.
+        if player == self.local {
+            show_objectives(lines);
+        }
+    }
+
+    fn objectives_full(&mut self, player: u8, lines: &[String]) {
+        if player == self.local {
+            set_objectives_dialog(lines);
+        }
+    }
+
     fn set_paused(&mut self, on: bool) {
         let host = HOST.load(Ordering::Acquire);
         if !host.is_null() {
@@ -1611,6 +1630,36 @@ fn show_timer(ticks: Option<u32>) {
     }
 }
 
+/// `act.objectives`: the lines in the top-left corner of the HUD, below the resource bar, in
+/// order; none removes them. Each is set again, removed first, so the host keeps them in order.
+fn show_objectives(lines: &[String]) {
+    let Some(host) = host() else { return };
+    if host.struct_size < W2R_HOST_HUD_TEXT_SIZE {
+        return;
+    }
+    for key in OBJECTIVE_KEYS {
+        unsafe { (host.hud_text_set)(host.token, s(key), s(""), W2R_HUD_TOP_LEFT) };
+    }
+    for (key, line) in OBJECTIVE_KEYS.iter().zip(lines) {
+        // A dash before each line, as the campaign's objectives have it.
+        let dashed = if line.starts_with('-') { line.clone() } else { format!("-{line}") };
+        unsafe { (host.hud_text_set)(host.token, s(key), s(&dashed), W2R_HUD_TOP_LEFT) };
+    }
+}
+
+/// The game's Objectives dialog: the whole list, up to 8 lines; none gives the game's own text back. An
+/// older host has no call for it and keeps the HUD lines only.
+fn set_objectives_dialog(lines: &[String]) {
+    let Some(host) = host() else { return };
+    if host.struct_size < W2R_HOST_OBJECTIVES_SIZE {
+        return;
+    }
+    let status = unsafe { (host.objectives_set)(host.token, s(&lines.join("\n"))) };
+    if status != W2R_OK {
+        log(host, W2R_LOG_WARN, &format!("objectives not set ({status})"));
+    }
+}
+
 /// In place of the game's `ApplyDamage(attacker, target, damage)`: damage to an invincible unit
 /// is dropped.
 unsafe extern "C" fn damage_detour(attacker: *mut c_void, target: *mut c_void, damage: u32) {
@@ -1690,6 +1739,11 @@ fn drop_engine(slot: &mut Option<Engine>) -> Option<Engine> {
         }
         unhook_damage();
         show_timer(None);
+        show_objectives(&[]);
+        set_objectives_dialog(&[]);
+        if let Some(host) = host() {
+            briefing_music(host, None);
+        }
         *PACE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     engine
@@ -1781,7 +1835,35 @@ fn show_briefing(words: &BriefingWords) {
     if host.struct_size >= W2R_HOST_BRIEFING_SIZE && !words.text.is_empty() {
         let list = words.objectives.join("\n");
         unsafe { (host.briefing_objectives_set)(host.token, s(&list)) };
+        briefing_music(host, words.music);
         unsafe { (host.briefing_show)(host.token, s(&words.title), s(&words.text), u32::from(words.background)) };
+    }
+}
+
+/// The song the host's briefing screen plays (its briefing context, both races): `song`, or the
+/// game's own war room song again for `None`. Only this machine hears it.
+fn briefing_music(host: &W2rHost, song: Option<&str>) {
+    if host.struct_size < W2R_HOST_MUSIC_SIZE {
+        return;
+    }
+    match song {
+        Some(song) => {
+            let songs = [s(song)];
+            let status = unsafe {
+                (host.music_set_context)(host.token, W2R_MUSIC_CTX_BRIEFING, W2R_MUSIC_SIDE_OWN, songs.as_ptr(), 1)
+            };
+            if status != W2R_OK {
+                log(host, W2R_LOG_WARN, &format!("briefing music {song:?} not set: status {status}"));
+            }
+            BRIEFING_MUSIC.store(true, Ordering::Release);
+        }
+        None => {
+            if BRIEFING_MUSIC.swap(false, Ordering::AcqRel) {
+                unsafe {
+                    (host.music_set_context)(host.token, W2R_MUSIC_CTX_BRIEFING, W2R_MUSIC_SIDE_OWN, core::ptr::null(), 0)
+                };
+            }
+        }
     }
 }
 
