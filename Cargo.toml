@@ -13,9 +13,9 @@ name = "w2r_triggers"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# The SDK branch with the draft map-section and step events (ABI 1.11.0).
-w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "51ed5e2" }
-w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "51ed5e2" }
+# The SDK branch with the draft map-section and step events (ABI 1.12.0).
+w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "e4a7da1" }
+w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "e4a7da1" }
 
 # Inflates a section stored deflated (flag bit 0); pure Rust.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
