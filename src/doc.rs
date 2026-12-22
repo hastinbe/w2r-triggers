@@ -25,6 +25,16 @@ pub const MAX_OBJECTIVE: usize = 120;
 /// lines of 64 bytes, and the countdown keeps one.
 pub const MAX_HUD_OBJECTIVES: usize = 3;
 pub const MAX_HUD_OBJECTIVE: usize = 64;
+
+/// An objective as its HUD line: a dash before it, as the campaign's objectives have, and the whole
+/// line within `MAX_HUD_OBJECTIVE` bytes. The host refuses a longer line rather than cutting it, so
+/// the dash has to come out of the text's share.
+pub fn hud_line(text: &str) -> String {
+    let mut line = if text.starts_with('-') { text.to_owned() } else { format!("-{text}") };
+    // Printable ASCII only, so any byte index is a character boundary.
+    line.truncate(MAX_HUD_OBJECTIVE);
+    line
+}
 /// The longest next scenario file name (NXT-01).
 pub const MAX_SCENARIO_FILE: usize = 64;
 

@@ -1847,6 +1847,18 @@ fn briefings_and_the_next_scenario() {
 }
 
 #[test]
+fn a_hud_objective_stays_within_the_hosts_line_with_its_dash() {
+    use crate::doc::{MAX_HUD_OBJECTIVE, hud_line};
+    assert_eq!(hud_line("Hold the bridge"), "-Hold the bridge");
+    assert_eq!(hud_line("- Hold the bridge"), "- Hold the bridge");
+    for len in [MAX_HUD_OBJECTIVE - 1, MAX_HUD_OBJECTIVE, MAX_HUD_OBJECTIVE + 1, 120] {
+        let line = hud_line(&"x".repeat(len));
+        assert_eq!(line.len(), MAX_HUD_OBJECTIVE, "{len}");
+        assert!(line.starts_with("-x"), "{len}");
+    }
+}
+
+#[test]
 fn too_many_or_too_long_objectives_are_refused() {
     let one = |objectives: &str| {
         let json = format!(

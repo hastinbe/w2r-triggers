@@ -1641,8 +1641,7 @@ fn show_objectives(lines: &[String]) {
         unsafe { (host.hud_text_set)(host.token, s(key), s(""), W2R_HUD_TOP_LEFT) };
     }
     for (key, line) in OBJECTIVE_KEYS.iter().zip(lines) {
-        // A dash before each line, as the campaign's objectives have it.
-        let dashed = if line.starts_with('-') { line.clone() } else { format!("-{line}") };
+        let dashed = crate::doc::hud_line(line);
         unsafe { (host.hud_text_set)(host.token, s(key), s(&dashed), W2R_HUD_TOP_LEFT) };
     }
 }
