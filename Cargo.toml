@@ -24,7 +24,7 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 # Exports and callbacks are called by the host; the ABI header documents the contract.
 missing_safety_doc = "allow"
 
-# Local only, until the SDK with inspector_set is pushed and pinned.
+# Local only: remove, and move the pin above, once the SDK with inspector_set is pushed.
 [patch."https://github.com/hastinbe/w2r-sdk"]
-w2r-abi = { path = "../w2r-sdk-inspect/crates/w2r-abi" }
-w2r-formats = { path = "../w2r-sdk-inspect/crates/w2r-formats" }
+w2r-abi = { path = "../w2r-sdk/crates/w2r-abi" }
+w2r-formats = { path = "../w2r-sdk/crates/w2r-formats" }
