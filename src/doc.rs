@@ -145,10 +145,12 @@ pub const SEA: u8 = 2;
 pub const AIR: u8 = 4;
 
 /// A rectangle of tiles: `left` and `top` are inside, `right` and `bottom` are not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
     /// 1..=255.
     pub id: u8,
+    /// As the map maker wrote it: the inspector labels the outline with it.
+    pub name: String,
     pub left: u8,
     pub top: u8,
     pub right: u8,
@@ -1110,6 +1112,7 @@ fn location_list(items: &[Value], at: &str) -> Result<Vec<Location>, Fault> {
         };
         out.push(Location {
             id,
+            name: name.to_owned(),
             left: r[0],
             top: r[1],
             right: r[2],

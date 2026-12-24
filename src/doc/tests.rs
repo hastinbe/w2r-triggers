@@ -385,6 +385,7 @@ fn locations_and_the_unit_blocks_are_read() {
         d.locations[0],
         Location {
             id: 1,
+            name: "Gate".to_owned(),
             left: 10,
             top: 20,
             right: 14,

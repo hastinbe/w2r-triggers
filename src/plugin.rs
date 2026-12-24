@@ -1733,6 +1733,7 @@ fn unhook_damage() {
 fn drop_engine(slot: &mut Option<Engine>) -> Option<Engine> {
     let engine = slot.take();
     if engine.is_some() {
+        INSPECTING.store(false, Ordering::Release);
         if let Some(a) = addresses() {
             a.rules_back();
         }
@@ -1900,15 +1901,48 @@ fn placed_units(section: &W2rEvtMapSection) -> Vec<(u16, u16, u8, u8)> {
 }
 
 /// Steps between two reports to the loader's developer inspector.
-const INSPECT_EVERY: u64 = 20;
+const INSPECT_EVERY: u64 = 5;
+
+/// The inspector is open: the locations are outlined on the map.
+static INSPECTING: AtomicBool = AtomicBool::new(false);
+
+/// A location's outline and name, as `r | g << 8 | b << 16 | a << 24`.
+const OUTLINE: u32 = u32::from_le_bytes([230, 190, 90, 230]);
+/// World pixels in a tile.
+const TILE: f32 = 32.0;
+
+/// Draws the locations over the map view, every frame, while the inspector is open.
+unsafe extern "C" fn draw_locations(overlay: *const W2rOverlay) {
+    if !INSPECTING.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the host's table, valid for this call.
+    let Some(o) = (unsafe { overlay.as_ref() }) else { return };
+    let Ok(slot) = ENGINE.try_lock() else { return };
+    let Some(engine) = slot.as_ref() else { return };
+    for (name, [left, top, right, bottom]) in engine.outlines() {
+        let r = W2rRect { x: left as f32 * TILE, y: top as f32 * TILE, w: (right - left) as f32 * TILE, h: (bottom - top) as f32 * TILE };
+        let view = &o.view;
+        if r.x > view.x + view.w || r.x + r.w < view.x || r.y > view.y + view.h || r.y + r.h < view.y {
+            continue;
+        }
+        unsafe { (o.outline)(o.ctx, &r, OUTLINE, 2.0) };
+        // The name may be wider than a small location, so its box is not the location's.
+        let width = unsafe { (o.measure)(o.ctx, s(name), 0) };
+        let at = W2rRect { x: r.x + 4.0, y: r.y + 4.0, w: width + 4.0, h: 20.0 };
+        unsafe { (o.label)(o.ctx, &at, s(name), W2R_ALIGN_LEFT, OUTLINE) };
+    }
+}
 
 /// Tells the loader's developer mode what the triggers are doing, when it asks to hear.
 fn inspect(host: &W2rHost, engine: &Engine, game: &Live, step: &W2rEvtSimStep) {
     if host.struct_size < W2R_HOST_INSPECTOR_SIZE || u64::from(step.step) % INSPECT_EVERY != 1 {
         return;
     }
-    // An empty report first: nothing is built with developer mode off.
-    if unsafe { (host.inspector_set)(host.token, s("")) } != W2R_OK {
+    // An empty report first: nothing is built while nobody is looking.
+    let looking = unsafe { (host.inspector_set)(host.token, s("")) } == W2R_OK;
+    INSPECTING.store(looking, Ordering::Release);
+    if !looking {
         return;
     }
     let mut text = String::new();
@@ -2067,6 +2101,9 @@ unsafe extern "C" fn on_load(host: *const W2rHost) -> W2rStatus {
         return W2R_E_UNSUPPORTED;
     }
     HOST.store(host.cast_mut(), Ordering::Release);
+    if h.struct_size >= W2R_HOST_INSPECTOR_SIZE {
+        unsafe { (h.overlay_draw_register)(h.token, Some(draw_locations)) };
+    }
     let found = Addresses::find(h).and_then(|a| {
         let (record, _) = lookup(h, "GlobalSaveRecordMission")?;
         let (damage, _) = lookup(h, "ApplyDamage")?;

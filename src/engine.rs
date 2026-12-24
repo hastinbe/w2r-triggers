@@ -375,6 +375,19 @@ impl Engine {
         lines
     }
 
+    /// Every location of the document where it is now (`act.location` moves them), as its name and
+    /// its left, top, right and bottom in tiles.
+    pub fn outlines(&self) -> Vec<(&str, [i32; 4])> {
+        self.doc
+            .locations
+            .iter()
+            .filter_map(|l| {
+                let r = self.locations[usize::from(l.id)]?;
+                Some((l.name.as_str(), [r.left, r.top, r.right, r.bottom]))
+            })
+            .collect()
+    }
+
     /// RUN-02: the first step of the match.
     fn start(&mut self, game: &dyn Game) {
         self.started = true;

@@ -2231,3 +2231,9 @@ fn one_objectives_list_feeds_the_hud_and_a_briefing_without_its_own() {
     assert_eq!(g.hud[0], lines(&["a", "b", "c"]));
     assert_eq!(g.objectives, [lines(&["a", "b", "c", &long])]);
 }
+
+#[test]
+fn outlines_name_every_location_where_it_is() {
+    let e = engine(r#","locations":[{"id":3,"name":"Gate","rect":[2,4,6,8]}]"#, &trigger(r#""P1""#, ALWAYS, &gold("Current", "add", 1)));
+    assert_eq!(e.outlines(), [("Gate", [2, 4, 6, 8])]);
+}
