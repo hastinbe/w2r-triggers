@@ -741,7 +741,8 @@ pub enum Action {
     Allow {
         player: Players,
         what: Allow,
-        /// The bit in the game's table: 0..=31.
+        /// The bit in the game's table (0..=31), found from the document's `id`: a unit type, an
+        /// upgrade id or a spell name.
         id: u8,
         allow: bool,
     },
@@ -1743,6 +1744,58 @@ const SPELLS: [(&str, u8, u8, AimKind); 18] = [
     ("deathAndDecay", 56, 19, AimKind::Location),
 ];
 
+/// The bit of the game's allowed-units word for a unit type. The two races share a bit (a footman
+/// and a grunt are both bit 0). A type the game keeps no bit for (a hero, a critter, a guard
+/// tower) has none. Bit 31 is the wall, which the game offers only in a networked match.
+fn allow_unit_bit(unit: u8) -> Option<u8> {
+    /// The human type of each bit's pair; the orc type is the next number.
+    const PAIRS: [u8; 30] = [
+        0x00, 0x02, 0x04, 0x06, 0x08, 0x0a, 0x1a, 0x1e, 0x1c, 0x20, 0x26, 0x28, 0x2a, 0x0e, 0x46,
+        0x3a, 0x3c, 0x4c, 0x42, 0x50, 0x4e, 0x54, 0x44, 0x3e, 0x40, 0x4a, 0x58, 0x5a, 0x52, 0x48,
+    ];
+    /// The bits of `PAIRS`, in the same order: the game skips bit 13.
+    const BITS: [u8; 30] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28, 29, 30,
+    ];
+    /// The human and the orc wall.
+    const WALLS: [u8; 2] = [103, 104];
+    if WALLS.contains(&unit) {
+        return Some(31);
+    }
+    PAIRS.iter().position(|&human| human == unit & !1).map(|at| BITS[at])
+}
+
+/// The bit of the game's allowed-upgrades word for each research (upgrade ids 0 to 33), as the
+/// game's own upgrade table gives it. The two races share a bit. Arrow 2 (id 5) has Arrow 1's bit
+/// in that table. Ids 34 to 51 are the spells, which `what: "spell"` names.
+const UPGRADE_BITS: [u8; 34] = [
+    2, 3, 2, 3, 0, 0, 0, 1, 4, 5, 4, 5, 6, 7, 6, 7, 8, 9, 8, 9, 12, 13, 12, 13, 16, 17, 18, 19, 16,
+    17, 18, 19, 20, 20,
+];
+
+/// `act.allow`'s `id` as the bit of the game's table: a unit type, an upgrade id or a spell name.
+/// One the game keeps no bit for is refused.
+fn allow_bit(what: Allow, v: &Value, at: &str) -> Result<u8, Fault> {
+    match what {
+        Allow::Unit => match allow_unit_bit(unit_type(v, at)?) {
+            Some(bit) => Ok(bit),
+            None => fault("bad_value", at),
+        },
+        Allow::Upgrade => match UPGRADE_BITS.get(int(v, at, 0, 51)? as usize) {
+            Some(&bit) => Ok(bit),
+            None => fault("bad_value", at),
+        },
+        Allow::Spell => {
+            let name = text(v, at)?;
+            match SPELLS.iter().find(|(spell, ..)| *spell == name) {
+                Some(&(_, _, bit, _)) => Ok(bit),
+                None => fault("bad_value", at),
+            }
+        }
+    }
+}
+
 /// A `Text` with its placeholders resolved (TXT-01): `{name}`, `{name:P1}`, `{{` and `}}`.
 fn template(v: &Value, at: &str, names: &Names) -> Result<Vec<TextPart>, Fault> {
     template_limit(v, at, names, false, MAX_TEXT)
@@ -2467,10 +2520,11 @@ fn action(b: &Value, at: &str, kind: &str, names: &Names) -> Result<Action, Faul
                 ("upgrade", Allow::Upgrade),
                 ("spell", Allow::Spell),
             ];
+            let what = choice(have(b, "what"), &p("what"), &WHAT)?;
             Action::Allow {
                 player: players(have(b, "player"), &p("player"), false)?,
-                what: choice(have(b, "what"), &p("what"), &WHAT)?,
-                id: int(have(b, "id"), &p("id"), 0, 31)? as u8,
+                what,
+                id: allow_bit(what, have(b, "id"), &p("id"))?,
                 allow: boolean(have(b, "allow"), &p("allow"))?,
             }
         }

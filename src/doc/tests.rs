@@ -1100,7 +1100,7 @@ fn the_rest_of_the_blocks_are_read() {
                {"type":"act.alliance","player":"Current","with":"Computers","do":"ally"},
                {"type":"act.vision","player":"P1","with":"P2","do":"unshare","mutual":false},
                {"type":"act.reveal","players":"Humans","location":1},
-               {"type":"act.allow","player":"All","what":"spell","id":11,"allow":true},
+               {"type":"act.allow","player":"All","what":"spell","id":"bloodlust","allow":true},
                {"type":"act.var.copy","var":"wave","from":{"mem":"kills","player":"P3"}},
                {"type":"act.kill","units":{"count":2,"unit":"men","player":"Foes","where":[
                    {"hp":"atMost","n":50,"percent":true},{"mana":"atLeast","n":{"var":"wave"}},
@@ -1315,9 +1315,27 @@ fn mistakes_in_the_rest_of_the_blocks_are_refused() {
         act(r#"{"type":"act.mine","units":{"var":"Hero"},"mod":"multiply","n":2}"#),
         ("bad_value", format!("{A0}/mod"))
     );
+    // A unit type the game keeps no allowed bit for (32 is the battleship: fine; 57 is a critter).
     assert_eq!(
-        act(r#"{"type":"act.allow","player":"P1","what":"unit","id":32,"allow":false}"#),
+        act(r#"{"type":"act.allow","player":"P1","what":"unit","id":57,"allow":false}"#),
         ("bad_value", format!("{A0}/id"))
+    );
+    // Upgrade ids 34 and up are the spells, which go by name.
+    assert_eq!(
+        act(r#"{"type":"act.allow","player":"P1","what":"upgrade","id":34,"allow":false}"#),
+        ("bad_value", format!("{A0}/id"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.allow","player":"P1","what":"spell","id":"lightning","allow":false}"#),
+        ("bad_value", format!("{A0}/id"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.allow","player":"P1","what":"spell","id":11,"allow":false}"#),
+        ("bad_type", format!("{A0}/id"))
+    );
+    assert_eq!(
+        act(r#"{"type":"act.allow","player":"P1","what":"unit","id":"farm","allow":false}"#),
+        ("bad_type", format!("{A0}/id"))
     );
     assert_eq!(
         act(r#"{"type":"act.alliance","player":"P1","with":"P2","do":"marry"}"#),
@@ -1371,6 +1389,40 @@ fn mistakes_in_the_rest_of_the_blocks_are_refused() {
         act(r#"{"type":"act.kill","units":{"var":"Hero","where":[]}}"#),
         ("unknown_field", format!("{A0}/units/where"))
     );
+}
+
+/// The bit `act.allow` ends up with for one `what` and `id`.
+fn allowed_bit(what: &str, id: &str) -> u8 {
+    let json = one(
+        "",
+        &format!(r#"{{"type":"act.allow","player":"P1","what":"{what}","id":{id},"allow":false}}"#),
+    );
+    match parse_document(json.as_bytes()).unwrap().triggers[0].actions[0] {
+        Action::Allow { id, .. } => id,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn act_allow_takes_a_unit_type_an_upgrade_id_or_a_spell_name() {
+    // Seen in the game: these bits take the ballista, the archer, the farm and the wall away.
+    for (unit, bit) in [(4, 2), (5, 2), (8, 4), (9, 4), (58, 16), (59, 16), (103, 31), (104, 31)] {
+        assert_eq!(allowed_bit("unit", &unit.to_string()), bit, "unit {unit}");
+    }
+    // The peasant and the peon, the footman, the oil tanker, the transport before the destroyer
+    // in the type numbers but after it in the bits, the sappers after the skipped bit 13, the
+    // tower, the town hall and the shipyard.
+    let table = [(2, 1), (3, 1), (0, 0), (26, 6), (28, 8), (30, 7), (15, 14), (64, 25), (74, 26), (72, 30)];
+    for (unit, bit) in table {
+        assert_eq!(allowed_bit("unit", &unit.to_string()), bit, "unit {unit}");
+    }
+    // Seen in the game: bit 2 takes the weapon upgrade away, bit 12 the ballista upgrade.
+    for (upgrade, bit) in [(0, 2), (2, 2), (1, 3), (22, 12), (20, 12), (8, 4), (32, 20), (33, 20)] {
+        assert_eq!(allowed_bit("upgrade", &upgrade.to_string()), bit, "upgrade {upgrade}");
+    }
+    assert_eq!(allowed_bit("spell", r#""holyVision""#), 0);
+    assert_eq!(allowed_bit("spell", r#""raiseDead""#), 13);
+    assert_eq!(allowed_bit("spell", r#""deathAndDecay""#), 19);
 }
 
 #[test]
