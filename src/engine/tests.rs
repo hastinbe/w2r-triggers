@@ -366,7 +366,13 @@ fn inspect_says_what_ran_and_what_each_trigger_waits_on() {
     let lines = e.inspect(&g, 0);
     assert_eq!(
         lines,
-        ["Step 1", "Trigger 1 P1: done, ran 1x", "Trigger 2 P1: waits on condition 2 (Never)"]
+        [
+            "Step 1",
+            "Fired, newest first:",
+            "  step 1: trigger 1 P1",
+            "Trigger 1 P1: done, ran 1x",
+            "Trigger 2 P1: waits on condition 2 (Never)"
+        ]
     );
 }
 

@@ -1936,7 +1936,10 @@ unsafe extern "C" fn draw_locations(overlay: *const W2rOverlay) {
 
 /// Tells the loader's developer mode what the triggers are doing, when it asks to hear.
 fn inspect(host: &W2rHost, engine: &Engine, game: &Live, step: &W2rEvtSimStep) {
-    if host.struct_size < W2R_HOST_INSPECTOR_SIZE || u64::from(step.step) % INSPECT_EVERY != 1 {
+    // A step run while paused is one the map maker asked for: report it at once.
+    // SAFETY: the game's pause byte, on its main thread.
+    let paused = unsafe { core::ptr::read_volatile(game.a.pause_flags as *const u8) } & 1 != 0;
+    if host.struct_size < W2R_HOST_INSPECTOR_SIZE || !(paused || u64::from(step.step) % INSPECT_EVERY == 1) {
         return;
     }
     // An empty report first: nothing is built while nobody is looking.

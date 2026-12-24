@@ -242,6 +242,20 @@ pub struct Engine {
     /// How many cycles have run, and how many times a trigger's actions started: for the log.
     pub cycles: u64,
     pub fired: u64,
+    /// The latest trigger starts, oldest first, for the inspector.
+    history: std::collections::VecDeque<Fired>,
+}
+
+/// The trigger starts the inspector keeps.
+const HISTORY: usize = 6;
+
+/// One player's trigger starting: the last step it did, and how many times so far.
+#[derive(Clone, Copy)]
+struct Fired {
+    step: u32,
+    trigger: usize,
+    player: u8,
+    times: u32,
 }
 
 enum Flow {
@@ -285,6 +299,7 @@ impl Engine {
             results: [None; 8],
             cycles: 0,
             fired: 0,
+            history: Default::default(),
         }
     }
 
@@ -339,6 +354,13 @@ impl Engine {
         if self.timer > 0 {
             let paused = if self.timer_paused { " (paused)" } else { "" };
             lines.push(format!("Timer {}{paused}", self.timer));
+        }
+        if !self.history.is_empty() {
+            lines.push("Fired, newest first:".to_owned());
+        }
+        for f in self.history.iter().rev() {
+            let times = if f.times > 1 { format!(" (x{})", f.times) } else { String::new() };
+            lines.push(format!("  step {}: trigger {} P{}{times}", f.step, f.trigger + 1, f.player + 1));
         }
         let on: Vec<String> = (0..256).filter(|&i| self.switches[i]).map(|i| (i + 1).to_string()).collect();
         if !on.is_empty() {
@@ -569,6 +591,7 @@ impl Engine {
             self.lists[list][at].pc = 0;
             self.lists[list][at].runs += 1;
             self.fired += 1;
+            self.remember(trigger, current, self.lists[list][at].runs);
         }
         let count = self.doc.triggers[trigger].actions.len();
         while self.lists[list][at].pc < count {
@@ -583,6 +606,17 @@ impl Engine {
         copy.running = false;
         if !copy.preserved {
             copy.done = true;
+        }
+    }
+
+    /// A trigger that keeps firing stays one line, moved to the newest end.
+    fn remember(&mut self, trigger: usize, player: u8, times: u32) {
+        if let Some(at) = self.history.iter().position(|f| f.trigger == trigger && f.player == player) {
+            self.history.remove(at);
+        }
+        self.history.push_back(Fired { step: self.elapsed, trigger, player, times });
+        while self.history.len() > HISTORY {
+            self.history.pop_front();
         }
     }
 
