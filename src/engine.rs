@@ -205,6 +205,8 @@ struct Copy {
     preserved: bool,
     done: bool,
     pc: usize,
+    /// How many times its actions have started, for the inspector.
+    runs: u32,
 }
 
 pub struct Engine {
@@ -330,6 +332,49 @@ impl Engine {
         Some(as_number(var, self.vars[index][entry]))
     }
 
+    /// The state of the match for a map maker: time, switches, variables as `player` has them, and
+    /// every trigger copy with why it is not running. Reads only, so it cannot change the game.
+    pub fn inspect(&self, game: &dyn Game, player: u8) -> Vec<String> {
+        let mut lines = vec![format!("Step {}", self.elapsed)];
+        if self.timer > 0 {
+            let paused = if self.timer_paused { " (paused)" } else { "" };
+            lines.push(format!("Timer {}{paused}", self.timer));
+        }
+        let on: Vec<String> = (0..256).filter(|&i| self.switches[i]).map(|i| (i + 1).to_string()).collect();
+        if !on.is_empty() {
+            lines.push(format!("Switches on: {}", on.join(", ")));
+        }
+        for var in &self.doc.vars {
+            if let Some(value) = self.var(&var.name, player) {
+                lines.push(format!("{} = {value}", var.name));
+            }
+        }
+        for p in 0..8u8 {
+            for copy in &self.lists[usize::from(p)] {
+                let conditions = &self.doc.triggers[copy.trigger].conditions;
+                let state = if copy.running {
+                    format!("running action {}", copy.pc + 1)
+                } else if copy.done {
+                    "done".to_owned()
+                } else if conditions.is_empty() {
+                    "never runs: no conditions".to_owned()
+                } else {
+                    match conditions.iter().position(|c| !self.holds(game, p, c)) {
+                        Some(at) => {
+                            let kind = format!("{:?}", conditions[at]);
+                            let kind = kind.split([' ', '(', '{']).next().unwrap_or_default();
+                            format!("waits on condition {} ({kind})", at + 1)
+                        }
+                        None => "runs next cycle".to_owned(),
+                    }
+                };
+                let ran = if copy.runs > 0 { format!(", ran {}x", copy.runs) } else { String::new() };
+                lines.push(format!("Trigger {} P{}: {state}{ran}", copy.trigger + 1, p + 1));
+            }
+        }
+        lines
+    }
+
     /// RUN-02: the first step of the match.
     fn start(&mut self, game: &dyn Game) {
         self.started = true;
@@ -360,6 +405,7 @@ impl Engine {
                         preserved: false,
                         done: false,
                         pc: 0,
+                        runs: 0,
                     });
                 }
             }
@@ -508,6 +554,7 @@ impl Engine {
             }
             self.lists[list][at].running = true;
             self.lists[list][at].pc = 0;
+            self.lists[list][at].runs += 1;
             self.fired += 1;
         }
         let count = self.doc.triggers[trigger].actions.len();

@@ -1650,7 +1650,7 @@ fn show_objectives(lines: &[String]) {
 /// older host has no call for it and keeps the HUD lines only.
 fn set_objectives_dialog(lines: &[String]) {
     let Some(host) = host() else { return };
-    if host.struct_size < W2R_HOST_OBJECTIVES_SIZE {
+    if host.struct_size < W2R_HOST_INSPECTOR_SIZE {
         return;
     }
     let status = unsafe { (host.objectives_set)(host.token, s(&lines.join("\n"))) };
@@ -1899,6 +1899,29 @@ fn placed_units(section: &W2rEvtMapSection) -> Vec<(u16, u16, u8, u8)> {
     Vec::new()
 }
 
+/// Steps between two reports to the loader's developer inspector.
+const INSPECT_EVERY: u64 = 20;
+
+/// Tells the loader's developer mode what the triggers are doing, when it asks to hear.
+fn inspect(host: &W2rHost, engine: &Engine, game: &Live, step: &W2rEvtSimStep) {
+    if host.struct_size < W2R_HOST_INSPECTOR_SIZE || u64::from(step.step) % INSPECT_EVERY != 1 {
+        return;
+    }
+    // An empty report first: nothing is built with developer mode off.
+    if unsafe { (host.inspector_set)(host.token, s("")) } != W2R_OK {
+        return;
+    }
+    let mut text = String::new();
+    for line in engine.inspect(game, step.local_player) {
+        if text.len() + line.len() + 1 > W2R_MAX_INSPECTOR_BYTES as usize {
+            break;
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    unsafe { (host.inspector_set)(host.token, s(&text)) };
+}
+
 fn on_step(host: &W2rHost, step: &W2rEvtSimStep) {
     let Some(a) = addresses() else { return };
     let results = {
@@ -1925,6 +1948,7 @@ fn on_step(host: &W2rHost, step: &W2rEvtSimStep) {
             results: Vec::new(),
         };
         engine.on_step(&mut game, 1);
+        inspect(host, engine, &game, step);
         if first {
             log(
                 host,

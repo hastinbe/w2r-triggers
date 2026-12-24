@@ -357,6 +357,20 @@ fn gold(player: &str, modify: &str, n: u32) -> String {
 }
 
 #[test]
+fn inspect_says_what_ran_and_what_each_trigger_waits_on() {
+    let once = trigger(r#""P1""#, ALWAYS, &gold("Current", "add", 10));
+    let never = trigger(r#""P1""#, &format!(r#"{ALWAYS},{{"type":"cond.never"}}"#), &gold("Current", "add", 1));
+    let mut e = engine("", &format!("{once},{never}"));
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    let lines = e.inspect(&g, 0);
+    assert_eq!(
+        lines,
+        ["Step 1", "Trigger 1 P1: done, ran 1x", "Trigger 2 P1: waits on condition 2 (Never)"]
+    );
+}
+
+#[test]
 fn a_trigger_runs_once_unless_it_is_preserved() {
     let once = trigger(r#""P1""#, ALWAYS, &gold("Current", "add", 10));
     let kept = trigger(

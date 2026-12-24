@@ -1,6 +1,6 @@
 [package]
 name = "w2r-triggers"
-version = "0.14.3"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.85"
 publish = false
@@ -23,3 +23,8 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 [lints.clippy]
 # Exports and callbacks are called by the host; the ABI header documents the contract.
 missing_safety_doc = "allow"
+
+# Local only, until the SDK with inspector_set is pushed and pinned.
+[patch."https://github.com/hastinbe/w2r-sdk"]
+w2r-abi = { path = "../w2r-sdk-inspect/crates/w2r-abi" }
+w2r-formats = { path = "../w2r-sdk-inspect/crates/w2r-formats" }

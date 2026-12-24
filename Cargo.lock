@@ -20,16 +20,14 @@ dependencies = [
 [[package]]
 name = "w2r-abi"
 version = "1.11.0"
-source = "git+https://github.com/hastinbe/w2r-sdk?rev=e4a7da1#e4a7da1697150e6c03d36294db66fc993c7d6319"
 
 [[package]]
 name = "w2r-formats"
 version = "1.3.0"
-source = "git+https://github.com/hastinbe/w2r-sdk?rev=e4a7da1#e4a7da1697150e6c03d36294db66fc993c7d6319"
 
 [[package]]
 name = "w2r-triggers"
-version = "0.14.3"
+version = "0.15.0"
 dependencies = [
  "miniz_oxide",
  "w2r-abi",
