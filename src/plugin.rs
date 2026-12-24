@@ -34,7 +34,7 @@ use w2r_abi::*;
 
 use crate::doc::{self, Allow, Mem, Terrain};
 use crate::engine::{
-    BriefingWords, CARGO_GOLD, CARGO_LUMBER, CARGO_NONE, CARGO_OIL, Engine, Game, Unit, UnitKind,
+    BriefingWords, CARGO_GOLD, CARGO_LUMBER, CARGO_NONE, CARGO_OIL, Control, Engine, Game, Unit, UnitKind,
 };
 
 static HOST: AtomicPtr<W2rHost> = AtomicPtr::new(core::ptr::null_mut());
@@ -1907,7 +1907,7 @@ const INSPECT_EVERY: u64 = 5;
 static INSPECTING: AtomicBool = AtomicBool::new(false);
 
 /// A location's outline and name, as `r | g << 8 | b << 16 | a << 24`.
-const OUTLINE: u32 = u32::from_le_bytes([230, 190, 90, 230]);
+const OUTLINE: u32 = u32::from_le_bytes([230, 190, 90, 120]);
 /// World pixels in a tile.
 const TILE: f32 = 32.0;
 
@@ -1918,15 +1918,19 @@ unsafe extern "C" fn draw_locations(overlay: *const W2rOverlay) {
     }
     // SAFETY: the host's table, valid for this call.
     let Some(o) = (unsafe { overlay.as_ref() }) else { return };
-    let Ok(slot) = ENGINE.try_lock() else { return };
-    let Some(engine) = slot.as_ref() else { return };
+    let Ok(mut slot) = ENGINE.try_lock() else { return };
+    let Some(engine) = slot.as_mut() else { return };
+    clicked(engine);
+    if !OUTLINES.load(Ordering::Acquire) {
+        return;
+    }
     for (name, [left, top, right, bottom]) in engine.outlines() {
         let r = W2rRect { x: left as f32 * TILE, y: top as f32 * TILE, w: (right - left) as f32 * TILE, h: (bottom - top) as f32 * TILE };
         let view = &o.view;
         if r.x > view.x + view.w || r.x + r.w < view.x || r.y > view.y + view.h || r.y + r.h < view.y {
             continue;
         }
-        unsafe { (o.outline)(o.ctx, &r, OUTLINE, 2.0) };
+        unsafe { (o.outline)(o.ctx, &r, OUTLINE, 1.0) };
         // The name may be wider than a small location, so its box is not the location's.
         let width = unsafe { (o.measure)(o.ctx, s(name), 0) };
         let at = W2rRect { x: r.x + 4.0, y: r.y + 4.0, w: width + 4.0, h: 20.0 };
@@ -1948,15 +1952,53 @@ fn inspect(host: &W2rHost, engine: &Engine, game: &Live, step: &W2rEvtSimStep) {
     if !looking {
         return;
     }
-    let mut text = String::new();
-    for line in engine.inspect(game, step.local_player) {
+    send(host, engine, game, step.local_player);
+}
+
+/// What the clickable lines of the last report do, by line number.
+static LINES: Mutex<Vec<(usize, Option<Control>)>> = Mutex::new(Vec::new());
+/// The locations are drawn while the inspector is open; its first line turns them off.
+static OUTLINES: AtomicBool = AtomicBool::new(true);
+/// The player the last report was made for.
+static PLAYER: AtomicUsize = AtomicUsize::new(0);
+
+fn send(host: &W2rHost, engine: &Engine, game: &Live, player: u8) {
+    PLAYER.store(usize::from(player), Ordering::Release);
+    let (lines, controls) = engine.inspect_controls(game, player);
+    // The plugin's own line comes first; the engine's are numbered after it.
+    let shown = if OUTLINES.load(Ordering::Acquire) { "on" } else { "off" };
+    let mut text = format!("> Location outlines: {shown}\n");
+    for line in lines {
         if text.len() + line.len() + 1 > W2R_MAX_INSPECTOR_BYTES as usize {
             break;
         }
         text.push_str(&line);
         text.push('\n');
     }
+    let mut clicks = vec![(0, None)];
+    clicks.extend(controls.into_iter().map(|(at, c)| (at + 1, Some(c))));
+    *LINES.lock().unwrap_or_else(|e| e.into_inner()) = clicks;
     unsafe { (host.inspector_set)(host.token, s(&text)) };
+}
+
+/// Applies a click that is waiting, and reports again so it shows while the game is paused.
+fn clicked(engine: &mut Engine) {
+    let Some(host) = host() else { return };
+    let (mut line, mut back) = (0u32, 0u32);
+    if host.struct_size < W2R_HOST_INSPECTOR_SIZE || unsafe { (host.inspector_click)(host.token, &mut line, &mut back) } != W2R_OK {
+        return;
+    }
+    let found = LINES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(at, _)| *at == line as usize).map(|(_, c)| *c);
+    let (Some(control), Some(a)) = (found, addresses()) else { return };
+    let player = PLAYER.load(Ordering::Acquire) as u8;
+    match control {
+        Some(control) => engine.control(control, player, back != 0),
+        None => {
+            OUTLINES.fetch_xor(true, Ordering::AcqRel);
+        }
+    }
+    let game = Live { a, local: player, results: Vec::new() };
+    send(host, engine, &game, player);
 }
 
 fn on_step(host: &W2rHost, step: &W2rEvtSimStep) {

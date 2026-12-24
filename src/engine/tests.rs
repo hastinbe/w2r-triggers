@@ -369,7 +369,7 @@ fn inspect_says_what_ran_and_what_each_trigger_waits_on() {
         [
             "Step 1",
             "Fired, newest first:",
-            "  step 1: trigger 1 P1",
+            "  step 1: Trigger 1 P1",
             "Trigger 1 P1: done, ran 1x",
             "Trigger 2 P1: waits on condition 2 (Never)"
         ]
@@ -2242,4 +2242,34 @@ fn one_objectives_list_feeds_the_hud_and_a_briefing_without_its_own() {
 fn outlines_name_every_location_where_it_is() {
     let e = engine(r#","locations":[{"id":3,"name":"Gate","rect":[2,4,6,8]}]"#, &trigger(r#""P1""#, ALWAYS, &gold("Current", "add", 1)));
     assert_eq!(e.outlines(), [("Gate", [2, 4, 6, 8])]);
+}
+
+#[test]
+fn inspect_uses_the_names_the_map_gives() {
+    let on = r#"{"type":"act.switch","switch":3,"do":"set"}"#;
+    let t = format!(r#"{{"name":"Open gate","players":["P1"],"conditions":[{ALWAYS}],"actions":[{on}]}}"#);
+    let mut e = engine(r#","switches":[{"id":3,"name":"Gate"}]"#, &t);
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    let lines = e.inspect(&g, 0);
+    assert!(lines.contains(&"> Gate: on".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"Open gate P1: done, ran 1x".to_owned()), "{lines:?}");
+}
+
+#[test]
+fn a_click_flips_a_switch_and_counts_a_variable() {
+    let t = trigger(r#""P1""#, r#"{"type":"cond.never"}"#, &gold("Current", "add", 1));
+    let mut e = engine(r#","switches":[{"id":2,"name":"Door"}],"vars":[{"name":"n"}]"#, &t);
+    let mut g = Fake::new();
+    e.on_step(&mut g, 1);
+    let (lines, controls) = e.inspect_controls(&g, 0);
+    assert_eq!(&lines[controls[0].0], "> Door: off");
+    for (_, control) in &controls {
+        e.control(*control, 0, false);
+    }
+    let (lines, controls) = e.inspect_controls(&g, 0);
+    assert_eq!(&lines[controls[0].0], "> Door: on");
+    assert_eq!(&lines[controls[1].0], "> n = 1");
+    e.control(controls[1].1, 0, true);
+    assert_eq!(e.var("n", 0), Some(0));
 }

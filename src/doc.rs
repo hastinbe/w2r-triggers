@@ -782,6 +782,8 @@ pub enum Action {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trigger {
+    /// The map maker's name for it, empty without one: the inspector shows it.
+    pub name: String,
     /// Bit `p` set: player `p` (0..7) runs a copy. `All` sets all eight.
     pub owners: u8,
     pub conditions: Vec<Condition>,
@@ -799,6 +801,8 @@ pub struct Document {
     pub locations: Vec<Location>,
     pub vars: Vec<Var>,
     pub unit_vars: Vec<UnitVar>,
+    /// The switches the document names, by id (1 to 256).
+    pub switch_names: Vec<(u16, String)>,
     /// The `where` lists of the selections, each 1 to 8 filters long.
     pub filters: Vec<Vec<Where>>,
     /// The optional features the document asks for (`requires`), as `FEATURE_` bits.
@@ -888,6 +892,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
     let mut locations = Vec::new();
     let mut vars = Vec::new();
     let mut unit_vars = Vec::new();
+    let mut switches = Vec::new();
     let mut features = 0u16;
     for key in ["requires", "locations", "switches", "vars", "unitVars"] {
         let Some(v) = root.get(key) else { continue };
@@ -897,8 +902,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
         };
         match key {
             "locations" => locations = location_list(items, &at)?,
-            // Switch names are for editors; the ids are checked and the rest is not kept.
-            "switches" => switch_names(items, &at)?,
+            "switches" => switches = switch_names(items, &at)?,
             "vars" => vars = var_list(items, &at)?,
             "unitVars" => unit_vars = unit_var_list(items, &at, &vars)?,
             _ => features = feature_list(items, &at)?,
@@ -935,6 +939,7 @@ pub fn parse_document(raw: &[u8]) -> Result<Document, Fault> {
         locations,
         vars,
         unit_vars,
+        switch_names: switches,
         filters,
         features,
         briefing,
@@ -1123,22 +1128,22 @@ fn location_list(items: &[Value], at: &str) -> Result<Vec<Location>, Fault> {
     Ok(out)
 }
 
-fn switch_names(items: &[Value], at: &str) -> Result<(), Fault> {
-    let mut seen = Vec::new();
+fn switch_names(items: &[Value], at: &str) -> Result<Vec<(u16, String)>, Fault> {
+    let mut seen: Vec<(u16, String)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let at = format!("{at}/{i}");
         keys(item, &at, &["id", "name"], &["id", "name"])?;
         let id = int(have(item, "id"), &format!("{at}/id"), 1, 256)?;
-        if seen.contains(&id) {
+        if seen.iter().any(|(s, _)| i64::from(*s) == i64::from(id as u16)) {
             return fault("bad_value", &format!("{at}/id"));
         }
-        seen.push(id);
         let name = text(have(item, "name"), &format!("{at}/name"))?;
         if name.is_empty() || name.len() > 64 || !printable(name) {
             return fault("bad_value", &format!("{at}/name"));
         }
+        seen.push((id as u16, name.to_owned()));
     }
-    Ok(())
+    Ok(seen)
 }
 
 /// DOC-03: `[A-Za-z_][A-Za-z0-9_]{0,31}`.
@@ -1487,7 +1492,12 @@ fn trigger(v: &Value, at: &str, names: &Names) -> Result<Trigger, Fault> {
     }
     let conditions = blocks(v, at, "conditions", 16, names, condition)?;
     let actions = blocks(v, at, "actions", 64, names, action)?;
+    let name = match v.get("name") {
+        Some(n) => text(n, &format!("{at}/name"))?.to_owned(),
+        None => String::new(),
+    };
     Ok(Trigger {
+        name,
         owners,
         conditions,
         actions,

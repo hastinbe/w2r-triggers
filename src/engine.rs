@@ -209,6 +209,14 @@ struct Copy {
     runs: u32,
 }
 
+/// What a clickable inspector line does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Switch(u16),
+    /// The variable's place in the document.
+    Var(usize),
+}
+
 pub struct Engine {
     doc: Document,
     started: bool,
@@ -242,6 +250,8 @@ pub struct Engine {
     /// How many cycles have run, and how many times a trigger's actions started: for the log.
     pub cycles: u64,
     pub fired: u64,
+    /// Switches that have been set or cleared, so one that is off again stays listed.
+    touched: std::collections::BTreeSet<u16>,
     /// The latest trigger starts, oldest first, for the inspector.
     history: std::collections::VecDeque<Fired>,
 }
@@ -300,6 +310,7 @@ impl Engine {
             cycles: 0,
             fired: 0,
             history: Default::default(),
+            touched: Default::default(),
         }
     }
 
@@ -347,29 +358,62 @@ impl Engine {
         Some(as_number(var, self.vars[index][entry]))
     }
 
+    /// A map maker's click on an inspector line: a switch flips, a variable (as `player` has it)
+    /// goes up by one, or down with `back`.
+    pub fn control(&mut self, control: Control, player: u8, back: bool) {
+        match control {
+            Control::Switch(id) => {
+                let at = usize::from(id) - 1;
+                self.switches[at] = !self.switches[at];
+                self.touched.insert(id);
+            }
+            Control::Var(index) => {
+                let var = &self.doc.vars[index];
+                let entry = if var.per_player { usize::from(player & 7) } else { 0 };
+                let now = as_number(var, self.vars[index][entry]);
+                self.vars[index][entry] = store(var.signed, now + if back { -1 } else { 1 });
+            }
+        }
+    }
+
     /// The state of the match for a map maker: time, switches, variables as `player` has them, and
     /// every trigger copy with why it is not running. Reads only, so it cannot change the game.
     pub fn inspect(&self, game: &dyn Game, player: u8) -> Vec<String> {
+        self.inspect_controls(game, player).0
+    }
+
+    /// [`Engine::inspect`], and which of its lines (by number) can be clicked and what each does.
+    pub fn inspect_controls(&self, game: &dyn Game, player: u8) -> (Vec<String>, Vec<(usize, Control)>) {
+        let mut controls = Vec::new();
         let mut lines = vec![format!("Step {}", self.elapsed)];
         if self.timer > 0 {
             let paused = if self.timer_paused { " (paused)" } else { "" };
             lines.push(format!("Timer {}{paused}", self.timer));
+        }
+        // Named switches, and any other the match has set.
+        let mut ids: std::collections::BTreeSet<u16> = self.doc.switch_names.iter().map(|(id, _)| *id).collect();
+        ids.extend(&self.touched);
+        for id in ids {
+            let state = if self.switch(id) { "on" } else { "off" };
+            let name = match self.doc.switch_names.iter().find(|(s, _)| *s == id) {
+                Some((_, name)) => name.clone(),
+                None => format!("Switch {id}"),
+            };
+            controls.push((lines.len(), Control::Switch(id)));
+            lines.push(format!("> {name}: {state}"));
+        }
+        for (index, var) in self.doc.vars.iter().enumerate() {
+            if let Some(value) = self.var(&var.name, player) {
+                controls.push((lines.len(), Control::Var(index)));
+                lines.push(format!("> {} = {value}", var.name));
+            }
         }
         if !self.history.is_empty() {
             lines.push("Fired, newest first:".to_owned());
         }
         for f in self.history.iter().rev() {
             let times = if f.times > 1 { format!(" (x{})", f.times) } else { String::new() };
-            lines.push(format!("  step {}: trigger {} P{}{times}", f.step, f.trigger + 1, f.player + 1));
-        }
-        let on: Vec<String> = (0..256).filter(|&i| self.switches[i]).map(|i| (i + 1).to_string()).collect();
-        if !on.is_empty() {
-            lines.push(format!("Switches on: {}", on.join(", ")));
-        }
-        for var in &self.doc.vars {
-            if let Some(value) = self.var(&var.name, player) {
-                lines.push(format!("{} = {value}", var.name));
-            }
+            lines.push(format!("  step {}: {} P{}{times}", f.step, self.trigger_label(f.trigger), f.player + 1));
         }
         for p in 0..8u8 {
             for copy in &self.lists[usize::from(p)] {
@@ -391,10 +435,10 @@ impl Engine {
                     }
                 };
                 let ran = if copy.runs > 0 { format!(", ran {}x", copy.runs) } else { String::new() };
-                lines.push(format!("Trigger {} P{}: {state}{ran}", copy.trigger + 1, p + 1));
+                lines.push(format!("{} P{}: {state}{ran}", self.trigger_label(copy.trigger), p + 1));
             }
         }
-        lines
+        (lines, controls)
     }
 
     /// Every location of the document where it is now (`act.location` moves them), as its name and
@@ -606,6 +650,14 @@ impl Engine {
         copy.running = false;
         if !copy.preserved {
             copy.done = true;
+        }
+    }
+
+    /// The trigger's own name, or its number in the document.
+    fn trigger_label(&self, at: usize) -> String {
+        match self.doc.triggers[at].name.as_str() {
+            "" => format!("Trigger {}", at + 1),
+            name => name.to_owned(),
         }
     }
 
@@ -1181,6 +1233,7 @@ impl Engine {
                     SwitchDo::Toggle => !self.switches[i],
                     SwitchDo::Random => self.next_random() & 1 == 1,
                 };
+                self.touched.insert(i as u16 + 1);
             }
             Action::Var { var, modify, n } => {
                 let n = self.value(current, n);
