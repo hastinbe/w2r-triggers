@@ -1753,7 +1753,7 @@ fn invincible_mine_transform_reveal_and_allow() {
            {"type":"act.reveal","players":"Humans","location":2},
            {"type":"act.reveal","players":"P3","location":0},
            {"type":"act.allow","player":"Humans","what":"upgrade","id":3,"allow":false},
-           {"type":"act.allow","player":"P3","what":"spell","id":11,"allow":true}"#,
+           {"type":"act.allow","player":"P3","what":"spell","id":"bloodlust","allow":true}"#,
     );
     e.on_step(&mut g, 1);
     assert_eq!(

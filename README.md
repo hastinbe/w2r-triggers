@@ -95,8 +95,14 @@ The rest, as this version does it:
 - `act.alliance` writes the game's alliance table and brings the colours on the minimap up to date.
   `act.vision` writes the game's shared-vision bits. `act.reveal` lifts the fog once: the place is
   explored, and the game darkens it again when no unit sees it.
-- `act.allow` takes the bit number in the game's tables as `id` (0 to 31). Allowing a spell also
-  marks it researched.
+- `act.allow` takes as `id` what the rest of the format uses: a unit type for `what: "unit"`, an
+  upgrade id (0 to 33) for `"upgrade"` and a spell name, as in `act.cast`, for `"spell"`. The game
+  keeps one bit for a pair: switching the footman off switches the grunt off, and a research is
+  shared by the two races. A unit type or upgrade the game keeps no bit for (a hero, a critter, a
+  guard tower, upgrade ids 34 and up, which are the spells) is refused as `bad_value`. The wall
+  (types 103 and 104) can be switched off; the game offers it only in a multiplayer match. In the
+  game's own upgrade table Arrow 2 (id 5) has the same bit as Arrow 1. Allowing a spell also marks
+  it researched. Before 0.16.0 `id` was the bit number in the game's table.
 - `act.terrain` runs the game's own routines a tile at a time, the ones a demolition runs: trees
   become stumps, rocks and walls go, the tiles next to them are redrawn and the pathing regions
   join. Tiles are cleared from the open ground inwards so each one joins the ground next to it.
