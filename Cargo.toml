@@ -13,9 +13,9 @@ name = "w2r_triggers"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# The SDK branch with the draft map-section and step events (ABI 1.12.0).
-w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "e4a7da1" }
-w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "e4a7da1" }
+# The SDK with the map-section and step events and inspector_set (ABI 1.13.0 and later).
+w2r-abi = { git = "https://github.com/hastinbe/w2r-sdk", rev = "5534f93" }
+w2r-formats = { git = "https://github.com/hastinbe/w2r-sdk", rev = "5534f93" }
 
 # Inflates a section stored deflated (flag bit 0); pure Rust.
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
@@ -24,7 +24,3 @@ miniz_oxide = { version = "0.8", default-features = false, features = ["with-all
 # Exports and callbacks are called by the host; the ABI header documents the contract.
 missing_safety_doc = "allow"
 
-# Local only: remove, and move the pin above, once the SDK with inspector_set is pushed.
-[patch."https://github.com/hastinbe/w2r-sdk"]
-w2r-abi = { path = "../w2r-sdk/crates/w2r-abi" }
-w2r-formats = { path = "../w2r-sdk/crates/w2r-formats" }
