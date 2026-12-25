@@ -1366,7 +1366,7 @@ impl Engine {
                 };
                 // An empty target, or one inside something, gives no order.
                 let target = match order {
-                    Order::AttackUnit(t) | Order::Follow(t) => {
+                    Order::AttackUnit(t) | Order::Follow(t) | Order::Board(t) => {
                         match self.unit_of(game, current, t).filter(|u| !u.inside) {
                             Some(target) => Some(target),
                             None => return Flow::Next,

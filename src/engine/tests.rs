@@ -1330,6 +1330,8 @@ fn orders_go_to_a_place_or_after_a_unit() {
         order(r#""follow","target":"Hero""#),
         order(r#""stop""#),
         order(r#""stand""#),
+        order(r#""board","target":"Hero""#),
+        order(r#""unload""#),
         // An empty target gives no order, and a unit is not sent after itself.
         order(r#""attack","target":"Scout""#),
         r#"{"type":"act.order","units":{"var":"Hero"},"order":"follow","target":"Hero"}"#
@@ -1353,9 +1355,11 @@ fn orders_go_to_a_place_or_after_a_unit() {
             (6, 70, 71, Some(8)),
             (2, 20, 20, None),
             (13, 20, 20, None),
+            (3, 70, 71, Some(8)),
+            (29, 20, 20, None),
         ]
     );
-    assert_eq!(g.orders.len(), 14, "the same seven for the second footman");
+    assert_eq!(g.orders.len(), 18, "the same nine for the second footman");
 }
 
 #[test]

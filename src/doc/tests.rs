@@ -1028,6 +1028,14 @@ fn unit_block_mistakes_are_refused() {
         ("missing_field", format!("{A0}/location"))
     );
     assert_eq!(
+        order(r#","order":"board""#),
+        ("missing_field", format!("{A0}/target"))
+    );
+    assert_eq!(
+        order(r#","order":"unload","location":1"#),
+        ("unknown_field", format!("{A0}/location"))
+    );
+    assert_eq!(
         order(r#","order":"follow","location":1"#),
         ("unknown_field", format!("{A0}/location"))
     );

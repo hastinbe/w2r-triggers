@@ -454,17 +454,24 @@ pub enum Order {
     AttackAt(u8),
     AttackUnit(UnitRef),
     Follow(UnitRef),
+    /// Get into a transport.
+    Board(UnitRef),
+    /// A transport puts out everyone aboard, as its Unload button does.
+    Unload,
 }
 
 impl Order {
     pub fn id(self) -> u8 {
         match self {
             Order::Stop => 2,
-            Order::Move(_) => 3,
+            // The game has no order of its own for boarding: a land unit that is moved to its
+            // own transport gets in.
+            Order::Move(_) | Order::Board(_) => 3,
             Order::Patrol(_) => 5,
             Order::Follow(_) => 6,
             Order::AttackAt(_) | Order::AttackUnit(_) => 8,
             Order::Stand => 13,
+            Order::Unload => 29,
         }
     }
 }
@@ -2159,6 +2166,8 @@ fn order(b: &Value, at: &str, names: &Names) -> Result<Order, Fault> {
         Patrol,
         Attack,
         Follow,
+        Board,
+        Unload,
     }
     let p = |key: &str| format!("{at}/{key}");
     let kind = choice(
@@ -2171,6 +2180,8 @@ fn order(b: &Value, at: &str, names: &Names) -> Result<Order, Fault> {
             ("patrol", Kind::Patrol),
             ("attack", Kind::Attack),
             ("follow", Kind::Follow),
+            ("board", Kind::Board),
+            ("unload", Kind::Unload),
         ],
     )?;
     let place = |required| -> Result<u8, Fault> {
@@ -2182,17 +2193,18 @@ fn order(b: &Value, at: &str, names: &Names) -> Result<Order, Fault> {
         unit_ref(have(b, "target"), &p("target"), names)
     };
     Ok(match kind {
-        Kind::Stop | Kind::Stand => {
+        Kind::Stop | Kind::Stand | Kind::Unload => {
             args(b, at, &["units", "order"], &[])?;
-            if matches!(kind, Kind::Stop) {
-                Order::Stop
-            } else {
-                Order::Stand
+            match kind {
+                Kind::Stop => Order::Stop,
+                Kind::Stand => Order::Stand,
+                _ => Order::Unload,
             }
         }
         Kind::Move => Order::Move(place(&["units", "order", "location"])?),
         Kind::Patrol => Order::Patrol(place(&["units", "order", "location"])?),
         Kind::Follow => Order::Follow(target(&["units", "order", "target"])?),
+        Kind::Board => Order::Board(target(&["units", "order", "target"])?),
         // Exactly one of a location (attack-move) and a target.
         Kind::Attack => match (b.get("location").is_some(), b.get("target").is_some()) {
             (true, true) => return fault("bad_value", &p("target")),

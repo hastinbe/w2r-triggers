@@ -60,6 +60,10 @@ Units, as this version does them:
   within 12 tiles, and it stops there. A building stays where it is.
 - `act.order` gives the order as a player's order is given, after the same checks: nothing happens
   for a building, for an attack order to a unit that cannot attack, or for a unit inside something.
+- `act.order` also takes `board` and `unload`, which the spec does not have. `board` takes a
+  `target`, a unit variable holding a transport: land units of the transport's owner walk to it and
+  get in, and the transport comes to meet them. It holds six. `unload` is the transport's Unload
+  button: it puts everyone out where it is, so move it to the shore first.
 - `act.give` uses the game's own routine for a unit that changes sides. Nothing is given to a
   player whose slot is empty.
 - `act.hp` and `act.mana` write the value. A unit has mana when its type is a caster.
